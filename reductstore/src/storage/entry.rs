@@ -317,7 +317,7 @@ impl Entry {
     ///
     /// # Returns
     ///
-    /// HTTTPError - The error if any.
+    /// HTTPError - The error if any.
     pub async fn try_remove_oldest_block(&self) -> Result<u64, ReductError> {
         let mut bm = self.block_manager.write().await?;
         let oldest_block_id = *bm

@@ -56,12 +56,7 @@ impl Bucket {
 
         match quota_type {
             QuotaType::NONE => Ok(()),
-            QuotaType::FIFO => {
-                // Remote block deletion can take substantial time. Serialize cleanup so
-                // concurrent writes do not queue stale removals for the same block.
-                let _cleanup = self.quota_cleanup.lock().await;
-                self.remove_oldest_block(content_size, quota_size).await
-            }
+            QuotaType::FIFO => self.remove_oldest_block(content_size, quota_size).await,
             QuotaType::HARD => {
                 let entries = self.entries.read().await?;
                 let mut total_size = 0u64;
@@ -91,9 +86,23 @@ impl Bucket {
         };
 
         let mut candidates = BinaryHeap::new();
+
+        let mut size = content_size;
+        for (_, entry) in &entries {
+            size += entry.size().await?;
+        }
+
+        if size <= quota_size {
+            return Ok(());
+        }
+
+        // Remote block deletion can take substantial time. Serialize cleanup so
+        // concurrent writes do not queue stale removals for the same block.
+        let _cleanup = self.quota_cleanup.lock().await;
+
         let mut size = content_size;
         for (name, entry) in &entries {
-            size += entry.size().await?;
+            size += entry.size().await?; // we have to recalculate the size here because other threads may have changed it since the first calculation
             if entry.is_eligible_for_fifo_eviction() {
                 if let Some((block_id, _)) = entry.oldest_block().await? {
                     candidates.push(Reverse((block_id, name.clone())));
