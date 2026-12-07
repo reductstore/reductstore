@@ -26,7 +26,6 @@ use std::io::{Read, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 #[derive(Default)]
 pub(crate) struct BucketBuilder {
@@ -114,7 +113,7 @@ impl BucketBuilder {
             io_limiter,
             usage_counters,
             free_space_fn: self.free_space_fn.unwrap_or_else(default_free_space_fn),
-            quota_cleanup: Mutex::new(()),
+            estimate_size_lock: AsyncRwLock::new(0), // keep track of the estimated size of the bucket, and lock fifo eviction
         };
 
         bucket.save_settings().await?;
@@ -167,9 +166,11 @@ impl BucketBuilder {
             task_set.push((entry_name, handler));
         }
 
+        let mut size_estimate: u64 = 0;
         for (entry_name, task) in task_set {
             match task.await {
                 Ok(Some(entry)) => {
+                    size_estimate += entry.size().await?;
                     entries.insert(entry.name().to_string(), entry);
                 }
                 Ok(None) => {}
@@ -197,7 +198,7 @@ impl BucketBuilder {
             io_limiter,
             usage_counters,
             free_space_fn: self.free_space_fn.unwrap_or_else(default_free_space_fn),
-            quota_cleanup: Mutex::new(()),
+            estimate_size_lock: AsyncRwLock::new(size_estimate),
         })
     }
 }
