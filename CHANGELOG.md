@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recover read-only replicas from stale compressed block cache entries without returning HTTP 500, [PR-1643](https://github.com/reductstore/reductstore/pull/1643)
 - Keep decompressed files on disk while they are read, so eviction from the decompression cache doesn't break reads of compressed records, [PR-1660](https://github.com/reductstore/reductstore/pull/1660) by @ragen1337
 
+### Changed
+
+- Raise the minimum supported Rust version to 1.95 and update `parking_lot` to 0.13.0, [PR-1763](https://github.com/reductstore/reductstore/pull/1763)
+
 ### Internal
 
 - Replace the global file cache singleton with a cache injected through storage components, [PR-1661](https://github.com/reductstore/reductstore/pull/1661)
