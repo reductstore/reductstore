@@ -39,7 +39,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Mutex;
 
 pub(crate) use builder::BucketBuilder;
 
@@ -85,7 +84,7 @@ pub(crate) struct Bucket {
     io_limiter: InFlightIoLimiter,
     usage_counters: Arc<UsageCounters>,
     free_space_fn: FreeSpaceFn,
-    quota_cleanup: Mutex<()>,
+    estimate_size_lock: AsyncRwLock<u64>, // optimization for quota checks
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -241,9 +240,14 @@ impl Bucket {
         self.ensure_not_deleting().await?;
         self.ensure_entry_path_not_deleting(name).await?;
 
+        let requested_size = content_size
+            + (labels.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() + content_type.len())
+                as u64;
+        *self.estimate_size_lock.write().await? += requested_size;
+
         let get_entry = async || {
-            self.keep_quota_for(content_size).await?;
-            self.check_free_disk_space(content_size).await?;
+            self.keep_quota_for(requested_size).await?;
+            self.check_free_disk_space(requested_size).await?;
             self.get_or_create_entry(name).await?.upgrade()
         };
 
