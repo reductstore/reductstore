@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 ARG BUILDPLATFORM
-ARG FINAL_BASE_IMAGE=reduct/debian-base:trixie@sha256:309e3184ccceda190bcdeb11f6320e500cee6d618083af078b3cbd8684c17d2e
+ARG FINAL_BASE_IMAGE=reduct/debian-base:trixie@sha256:b78e1dc01caf324d6abd7732af43acc55a1fe1f0cb465805e17433ac86d5136f
 FROM --platform=${BUILDPLATFORM} ${FINAL_BASE_IMAGE} AS builder
 ARG BUILDPLATFORM
 
