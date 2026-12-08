@@ -133,6 +133,7 @@ impl BucketBuilder {
             fifo_pause: AsyncRwLock::new(None),
             #[cfg(test)]
             quota_wait_notify: AsyncRwLock::new(None),
+            estimate_size_lock: AsyncRwLock::new(0),
         };
 
         bucket.save_settings().await?;
@@ -191,9 +192,11 @@ impl BucketBuilder {
             task_set.push((entry_name, handler));
         }
 
+        let mut size_estimate: u64 = 0;
         for (entry_name, task) in task_set {
             match task.await {
                 Ok(Some(entry)) => {
+                    size_estimate += entry.size().await?;
                     entries.insert(entry.name().to_string(), entry);
                 }
                 Ok(None) => {}
@@ -231,6 +234,7 @@ impl BucketBuilder {
             fifo_pause: AsyncRwLock::new(None),
             #[cfg(test)]
             quota_wait_notify: AsyncRwLock::new(None),
+            estimate_size_lock: AsyncRwLock::new(size_estimate),
         })
     }
 }

@@ -57,6 +57,9 @@ impl Bucket {
         match quota_type {
             QuotaType::NONE => Ok(()),
             QuotaType::FIFO => {
+                if content_size > 0 && *self.estimate_size_lock.read().await? <= quota_size {
+                    return Ok(());
+                }
                 #[cfg(test)]
                 if let Some(notify) = self.quota_wait_notify.write().await?.take() {
                     notify.notify_one();
@@ -98,6 +101,7 @@ impl Bucket {
     }
 
     async fn remove_oldest_block(&self, content_size: u64) -> Result<(), ReductError> {
+        let mut estimate_size = self.estimate_size_lock.write().await?;
         let entries = {
             let entries = self.entries.read().await?;
             entries
@@ -105,7 +109,6 @@ impl Bucket {
                 .map(|(name, entry)| (name.clone(), Arc::clone(entry)))
                 .collect::<HashMap<_, _>>()
         };
-
         let mut candidates = BinaryHeap::new();
         let mut candidates_ready = false;
         let mut size = content_size;
@@ -143,6 +146,7 @@ impl Bucket {
             }
 
             if size <= quota_size {
+                *estimate_size = size;
                 return Ok(());
             }
 
@@ -266,7 +270,7 @@ mod tests {
             BucketSettings {
                 max_block_size: Some(20),
                 quota_type: Some(QuotaType::FIFO),
-                quota_size: Some(120),
+                quota_size: Some(119),
                 max_block_records: Some(100),
             },
             path,
@@ -292,6 +296,29 @@ mod tests {
                 "Record 0 not found in entry test/test-1"
             ))
         );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_fifo_estimate_can_exclude_index_metadata(path: PathBuf) {
+        let bucket = bucket(
+            BucketSettings {
+                max_block_size: Some(20),
+                quota_type: Some(QuotaType::FIFO),
+                quota_size: Some(120),
+                max_block_records: Some(100),
+            },
+            path,
+        )
+        .await;
+        let blob: &[u8] = &[0; 40];
+
+        write(&bucket, "test-1", 0, blob).await.unwrap();
+        write(&bucket, "test-2", 1, blob).await.unwrap();
+        write(&bucket, "test-3", 2, blob).await.unwrap();
+
+        assert!(bucket.clone().info().await.unwrap().info.size > 120);
+        assert!(read(&bucket, "test-1", 0).await.is_ok());
     }
 
     #[rstest]
@@ -361,6 +388,78 @@ mod tests {
         assert!(crate::storage::bucket::tests::read(&bucket, "first", 3)
             .await
             .is_ok());
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_fifo_quota_rechecks_size_after_waiting_for_cleanup(path: PathBuf) {
+        let bucket = bucket(BucketSettings::default(), path).await;
+        let blob: &[u8] = &[0; 40];
+        write(&bucket, "first", 1, blob).await.unwrap();
+        write(&bucket, "second", 2, blob).await.unwrap();
+
+        let (first, second) = {
+            let entries = bucket.entries.read().await.unwrap();
+            (entries["first"].clone(), entries["second"].clone())
+        };
+        let quota = second.size().await.unwrap();
+        *bucket.settings.write().await.unwrap() = BucketSettings {
+            quota_type: Some(QuotaType::FIFO),
+            quota_size: Some(quota),
+            ..BucketSettings::default()
+        };
+        let cleanup = bucket.quota_cleanup.write().await.unwrap();
+        let mut waiter = Box::pin(bucket.keep_quota_for(0));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        first.try_remove_oldest_block().await.unwrap();
+        drop(cleanup);
+
+        waiter.await.unwrap();
+        assert!(read(&bucket, "first", 1).await.is_err());
+        assert!(read(&bucket, "second", 2).await.is_ok());
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_fifo_quota_refreshes_entries_after_waiting_for_cleanup(path: PathBuf) {
+        let bucket = bucket(BucketSettings::default(), path).await;
+        let blob: &[u8] = &[0; 40];
+        write(&bucket, "first", 10, blob).await.unwrap();
+        write(&bucket, "second", 20, blob).await.unwrap();
+
+        let quota = bucket.clone().info().await.unwrap().info.size;
+        *bucket.settings.write().await.unwrap() = BucketSettings {
+            quota_type: Some(QuotaType::FIFO),
+            quota_size: Some(quota),
+            ..BucketSettings::default()
+        };
+        *bucket.estimate_size_lock.write().await.unwrap() = quota + 1;
+        let cleanup = bucket.quota_cleanup.write().await.unwrap();
+        let mut waiter = Box::pin(bucket.keep_quota_for(1));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+
+        // Create the older entry without acquiring the bucket's estimate lock.
+        let entry = bucket
+            .get_or_create_entry("new")
+            .await
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let mut writer = entry
+            .begin_write(1, blob.len() as u64, String::new(), Default::default())
+            .await
+            .unwrap();
+        writer
+            .send(Ok(Some(bytes::Bytes::from_static(blob))))
+            .await
+            .unwrap();
+        writer.send(Ok(None)).await.unwrap();
+        drop(cleanup);
+
+        waiter.await.unwrap();
+        assert!(read(&bucket, "new", 1).await.is_err());
+        assert!(read(&bucket, "first", 10).await.is_err());
+        assert!(read(&bucket, "second", 20).await.is_ok());
     }
 
     #[rstest]
