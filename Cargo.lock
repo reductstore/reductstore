@@ -3333,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "reduct-base"
-version = "1.21.8"
+version = "1.21.9"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "reduct-macros"
-version = "1.21.8"
+version = "1.21.9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3362,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "reductstore"
-version = "1.21.8"
+version = "1.21.9"
 dependencies = [
  "aes-siv",
  "argon2",

@@ -7,9 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
+## 1.21.9 - 2026-12-08
+
+### Fixed
 
 - Reduce write contention for buckets with FIFO quotas using an estimated bucket size, [#1761](https://github.com/reductstore/reductstore/pull/1761)
+
+### Changed
+
 - Update Rust dependencies, [PR-1762](https://github.com/reductstore/reductstore/pull/1762)
 
 ## 1.21.8 - 2026-11-23
