@@ -1047,23 +1047,23 @@ impl FileBatch {
                     "Cannot commit file batch with pending remote mutations"
                 ));
             }
-            let paths = batches
-                .path_owners
-                .iter()
-                .filter_map(|(path, owner)| (*owner == self.token.id).then(|| path.clone()))
-                .collect::<Vec<_>>();
-            for path in &paths {
-                batches.path_owners.remove(path);
-            }
-            batches.active.remove(&self.token.id);
-            paths
+            self.release_owned_paths(&mut batches)
         };
-        for path in paths {
-            if let Some(file) = self.cache.read().await?.get(&path).cloned() {
-                file.write().await?.set_batch_owner(None);
+        self.clear_cached_owners(paths).await
+    }
+
+    /// Abandons the batch and releases its paths without publishing pending remote mutations.
+    ///
+    /// Use it when the operation that owns the batch fails, so its paths can be claimed again.
+    pub async fn abort(&mut self) -> Result<(), ReductError> {
+        let paths = {
+            let mut batches = self.batches.write().await?;
+            if !batches.active.contains_key(&self.token.id) {
+                return Ok(());
             }
-        }
-        Ok(())
+            self.release_owned_paths(&mut batches)
+        };
+        self.clear_cached_owners(paths).await
     }
 
     async fn validate_path_owner(&self, path: &Path) -> Result<(), ReductError> {
@@ -1134,6 +1134,28 @@ impl FileBatch {
     async fn set_state(&self, state: BatchState) -> Result<(), ReductError> {
         let mut batches = self.batches.write().await?;
         self.active_batch_mut(&mut batches)?.state = state;
+        Ok(())
+    }
+
+    fn release_owned_paths(&self, batches: &mut BatchRegistry) -> Vec<PathBuf> {
+        let paths = batches
+            .path_owners
+            .iter()
+            .filter_map(|(path, owner)| (*owner == self.token.id).then(|| path.clone()))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            batches.path_owners.remove(path);
+        }
+        batches.active.remove(&self.token.id);
+        paths
+    }
+
+    async fn clear_cached_owners(&self, paths: Vec<PathBuf>) -> Result<(), ReductError> {
+        for path in paths {
+            if let Some(file) = self.cache.read().await?.get(&path).cloned() {
+                file.write().await?.set_batch_owner(None);
+            }
+        }
         Ok(())
     }
 }
@@ -1914,6 +1936,66 @@ mod tests {
             .sync_all()
             .await
             .unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn batch_abort_releases_owned_paths(tmp_dir: PathBuf) {
+        let file_path = tmp_dir.join(".publication");
+        let backend = build_backend(|mock| {
+            expect_path(mock, &tmp_dir, 1);
+            expect_try_exists(mock, &file_path, false, 1);
+            expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 2);
+            expect_upload(mock, &file_path, 1);
+        });
+        let cache = build_cache(backend);
+        let mut aborted = cache.begin_batch().await.unwrap();
+        {
+            let mut file = cache
+                .write_or_create_in_batch(&aborted.token(), &file_path, SeekFrom::Start(0))
+                .await
+                .unwrap();
+            file.write_all(b"updating").unwrap();
+        }
+
+        aborted.abort().await.unwrap();
+        {
+            let batches = cache.batches.read().await.unwrap();
+            assert!(!batches.active.contains_key(&aborted.token().id));
+            assert!(!batches.path_owners.contains_key(&file_path));
+        }
+        cache
+            .cache
+            .read()
+            .await
+            .unwrap()
+            .get(&file_path)
+            .unwrap()
+            .write()
+            .await
+            .unwrap()
+            .sync_all()
+            .await
+            .unwrap();
+
+        let next = cache.begin_batch().await.unwrap();
+        drop(
+            cache
+                .write_or_create_in_batch(&next.token(), &file_path, SeekFrom::Start(0))
+                .await
+                .unwrap(),
+        );
+        aborted.abort().await.unwrap();
+        assert_eq!(
+            cache
+                .batches
+                .read()
+                .await
+                .unwrap()
+                .path_owners
+                .get(&file_path),
+            Some(&next.token().id)
+        );
     }
 
     #[rstest]
