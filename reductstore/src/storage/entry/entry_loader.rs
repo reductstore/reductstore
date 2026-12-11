@@ -14,7 +14,7 @@ use prost::Message;
 
 use crate::cfg::Cfg;
 use crate::cfg::InstanceRole::Replica;
-use crate::core::file_cache::{BatchToken, FileCache};
+use crate::core::file_cache::{BatchToken, FileBatch, FileCache};
 use crate::core::sync::AsyncRwLock;
 use crate::storage::block_manager::block_index::BlockIndex;
 use crate::storage::block_manager::compress::CompressionAlgorithm;
@@ -244,6 +244,40 @@ impl EntryLoader {
         file_cache: Arc<FileCache>,
     ) -> Result<Entry, ReductError> {
         let mut file_batch = file_cache.begin_batch_for_scope(&path).await?;
+        let result = Self::restore_entry_from_blocks_in_batch(
+            &mut file_batch,
+            path.clone(),
+            entry_name,
+            bucket_name,
+            options,
+            cfg,
+            io_limiter,
+            usage_counters,
+            file_cache,
+        )
+        .await;
+
+        if result.is_err() {
+            // Release the batch so the entry's files (e.g. `.publication`) are not
+            // left owned by an abandoned batch after a failed restore.
+            if let Err(err) = file_batch.abort().await {
+                error!("Failed to release file batch for entry {:?}: {}", path, err);
+            }
+        }
+        result
+    }
+
+    async fn restore_entry_from_blocks_in_batch(
+        file_batch: &mut FileBatch,
+        path: PathBuf,
+        entry_name: String,
+        bucket_name: String,
+        options: EntrySettings,
+        cfg: Arc<Cfg>,
+        io_limiter: InFlightIoLimiter,
+        usage_counters: Arc<UsageCounters>,
+        file_cache: Arc<FileCache>,
+    ) -> Result<Entry, ReductError> {
         let token = file_batch.token();
 
         // Announce the repair window so replicas observe `Updating` until the
@@ -1383,6 +1417,54 @@ mod tests {
             err.status(),
             reduct_base::error::ErrorCode::InternalServerError
         );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_failed_restore_releases_publication_marker(
+        path: PathBuf,
+        entry_settings: EntrySettings,
+        file_cache: Arc<FileCache>,
+    ) {
+        let entry = entry(entry_settings.clone(), path.clone(), file_cache.clone()).await;
+        write_stub_record(&entry, 1).await;
+        entry.sync_fs().await.unwrap();
+        {
+            let mut bm = entry.block_manager.write().await.unwrap();
+            bm.save_cache_on_disk().await.unwrap();
+            bm.compress_block(1, CompressionAlgorithm::Zstd)
+                .await
+                .unwrap();
+        }
+
+        let entry_path = path.join("entry");
+        file_cache
+            .remove(&entry_path.join(BLOCK_INDEX_FILE))
+            .await
+            .unwrap();
+        fs::write(
+            entry_path.join(format!("1{}", COMPRESSED_DESCRIPTOR_FILE_EXT)),
+            b"not valid zstd",
+        )
+        .unwrap();
+
+        assert!(EntryLoader::restore_entry(
+            entry_path.clone(),
+            entry_settings,
+            Cfg::default().into(),
+            Default::default(),
+            file_cache.clone(),
+        )
+        .await
+        .is_err());
+
+        let mut batch = file_cache.begin_batch_for_scope(&entry_path).await.unwrap();
+        let marker = publication::Publication::new().updating().unwrap();
+        publication::write_local_in_batch(&batch.token(), &entry_path, &marker, &file_cache)
+            .await
+            .expect("failed restore must not keep the publication marker claimed");
+        batch.sync_all().await.unwrap();
+        batch.commit().await.unwrap();
     }
 
     #[rstest]
