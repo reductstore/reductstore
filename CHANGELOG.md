@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Release the file batch when restoring an entry from blocks fails, so `.publication` is not left owned by an abandoned batch, [PR-1766](https://github.com/reductstore/reductstore/pull/1766)
 - Coerce values of the `#strict` query directive with the same rules as condition values, [PR-1721](https://github.com/reductstore/reductstore/pull/1721)
 - Skip publication cycle for clean entry compaction, [PR-1704](https://github.com/reductstore/reductstore/pull/1704)
 - Hide retained attachment versions after removal so attachment listings do not expose deleted keys, [PR-1723](https://github.com/reductstore/reductstore/pull/1723)
