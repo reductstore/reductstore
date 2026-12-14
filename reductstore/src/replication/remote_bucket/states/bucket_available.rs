@@ -35,12 +35,11 @@ impl BucketAvailableState {
         // if it is a network error, we can retry got to unavailable state and wait
 
         match err.status {
-            ErrorCode::Timeout
-            | ErrorCode::ConnectionError
-            | ErrorCode::BadGateway
-            | ErrorCode::ServiceUnavailable
-            | ErrorCode::GatewayTimeout
-            | ErrorCode::TooManyRequests => {
+            ErrorCode::InvalidRequest => {
+                self.last_result = Err(err);
+                self
+            }
+            _ => {
                 debug!(
                     "Failed to write record to remote bucket {}{}: {}",
                     self.bucket.server_url(),
@@ -53,10 +52,6 @@ impl BucketAvailableState {
                     self.bucket.name().to_string(),
                     err,
                 ))
-            }
-            _ => {
-                self.last_result = Err(err);
-                self
             }
         }
     }
