@@ -366,6 +366,8 @@ impl ReplicationSender {
                 }
             }
             Err(err) => {
+                // A failed request confirms no transactions, even if the bucket is still active.
+                acknowledged_prefix = 0;
                 debug!(
                     "Failed to replicate batch of records from {}/{} {:?}",
                     src_bucket, entry_name, err
@@ -664,6 +666,9 @@ mod tests {
         mut remote_bucket: MockRmBucket,
         settings: ReplicationSettings,
     ) {
+        let err = ReductError::new(ErrorCode::InternalServerError, "body reset");
+        let batch_error = err.clone();
+        let mut sequence = mockall::Sequence::new();
         remote_bucket
             .expect_write_batch()
             .with(
@@ -671,11 +676,19 @@ mod tests {
                 predicate::function(|batch: &Vec<_>| batch.len() == 2),
             )
             .times(1)
-            .returning(|_, _| {
-                Err(ReductError::new(
-                    ErrorCode::InternalServerError,
-                    "body reset",
-                ))
+            .in_sequence(&mut sequence)
+            .returning(move |_, _| Err(batch_error.clone()));
+        remote_bucket
+            .expect_write_batch()
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_, batch| {
+                let transactions: Vec<_> = batch.into_iter().map(|(_, tx)| tx).collect();
+                assert_eq!(
+                    transactions,
+                    [Transaction::WriteRecord(10), Transaction::WriteRecord(20)]
+                );
+                Ok(ErrorRecordMap::new())
             });
         remote_bucket.expect_is_active().return_const(true);
         let mut sender = build_sender(remote_bucket, settings).await;
@@ -684,8 +697,16 @@ mod tests {
             imitate_write_record(&sender, transaction, 5).await;
         }
 
-        sender.run().await.unwrap();
+        assert_eq!(
+            sender.run().await.unwrap(),
+            SyncState::SyncedOrRemoved(vec![(Err(err), 2, 0)], vec![])
+        );
         assert_eq!(log_front(&sender, "test").await, transactions);
+        assert_eq!(
+            sender.run().await.unwrap(),
+            SyncState::SyncedOrRemoved(vec![(Ok(()), 2, 10)], vec![])
+        );
+        assert!(log_front(&sender, "test").await.is_empty());
     }
 
     #[rstest]
