@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve replication transactions after interrupted batch requests and allow retrying interrupted writes, [#1774](https://github.com/reductstore/reductstore/pull/1774)
+
 ## 1.21.9 - 2026-12-08
 
 ### Fixed
