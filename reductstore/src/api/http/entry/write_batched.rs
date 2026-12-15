@@ -771,6 +771,60 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aborted_batch_leaves_partial_record_and_retry_conflicts(
+        #[future] keeper: Arc<StateKeeper>,
+        mut headers: HeaderMap,
+        path_to_entry_1: Path<HashMap<String, String>>,
+    ) {
+        let keeper = keeper.await;
+        let components = keeper.get_anonymous().await.unwrap();
+        headers.insert("content-length", "8".parse().unwrap());
+        headers.insert("x-reduct-time-1", "4,text/plain".parse().unwrap());
+        headers.insert("x-reduct-time-2", "4,text/plain".parse().unwrap());
+
+        let body = Body::from_stream(stream::iter(vec![
+            Ok::<Bytes, ReductError>(Bytes::from("abcde")),
+            Err(bad_request!("connection reset")),
+        ]));
+        let err = write_batched_records(
+            State(Arc::clone(&keeper)),
+            headers.clone(),
+            Path(path_to_entry_1.0.clone()),
+            body,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.status(), ErrorCode::BadRequest);
+
+        let bucket = components
+            .storage
+            .get_bucket("bucket-1")
+            .await
+            .unwrap()
+            .upgrade_and_unwrap();
+        let mut complete = bucket.begin_read("entry-1", 1).await.unwrap();
+        assert_eq!(complete.read_chunk().unwrap(), Ok(Bytes::from("abcd")));
+        let err = bucket.begin_read("entry-1", 2).await.err().unwrap();
+        assert_eq!(err.status(), ErrorCode::TooEarly);
+
+        let response = write_batched_records(
+            State(keeper),
+            headers,
+            path_to_entry_1,
+            Body::from("abcdefgh"),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        assert!(response.headers()["x-reduct-error-2"]
+            .to_str()
+            .unwrap()
+            .starts_with("409,"));
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_write_batched_records_ingress_rate_limit(
         #[future] ingress_limited_keeper: Arc<StateKeeper>,

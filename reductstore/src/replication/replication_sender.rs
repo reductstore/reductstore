@@ -12,7 +12,6 @@ use reduct_base::error::{ErrorCode, ReductError};
 use reduct_base::io::BoxedReadRecord;
 use reduct_base::msg::replication_api::ReplicationSettings;
 use std::cmp::PartialEq;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, Duration};
@@ -38,7 +37,7 @@ type ResultResult = (Result<(), ReductError>, u64, u64);
 
 #[derive(Debug, PartialEq)]
 pub(super) enum SyncState {
-    SyncedOrRemoved(Vec<ResultResult>),
+    SyncedOrRemoved(Vec<ResultResult>, Vec<Transaction>),
     NotAvailable(Vec<ResultResult>),
     NoTransactions,
     BrokenLog(String),
@@ -49,6 +48,7 @@ pub(super) enum SyncState {
 struct SendOutcome {
     counter: Vec<ResultResult>,
     bucket_active: bool,
+    failed_transactions: Vec<Transaction>,
 }
 
 /// One entry's batch prepared for sending, together with everything needed to
@@ -57,9 +57,8 @@ struct PreparedBatch {
     entry_name: String,
     dst_entry_name: String,
     batch: Vec<(BoxedReadRecord, Transaction)>,
-    batch_sizes: BTreeMap<u64, u64>,
+    batch_sizes: Vec<(Transaction, u64)>,
     counter: Vec<ResultResult>,
-    processed_transactions: usize,
     log: TransactionLogRef,
 }
 
@@ -116,6 +115,7 @@ impl ReplicationSender {
         entries.sort();
 
         let mut counter = Vec::new();
+        let mut failed_transactions = Vec::new();
         let mut send_task: Option<JoinHandle<SendOutcome>> = None;
 
         for entry_name in entries.iter() {
@@ -131,11 +131,11 @@ impl ReplicationSender {
             .await;
 
             if let Some(task) = send_task.take() {
-                if !Self::join_send_task(task, &mut counter).await {
+                if !Self::join_send_task(task, &mut counter, &mut failed_transactions).await {
                     // The remote bucket is not available: stop the pass, the
                     // remaining transactions (including the freshly prepared
                     // batch) stay in their logs.
-                    return Ok(Self::make_state(counter, false));
+                    return Ok(Self::make_state(counter, false, failed_transactions));
                 }
             }
 
@@ -156,12 +156,12 @@ impl ReplicationSender {
         }
 
         // wait for the last send
-        let mut bucket_active = true;
         if let Some(task) = send_task.take() {
-            bucket_active = Self::join_send_task(task, &mut counter).await;
+            let active = Self::join_send_task(task, &mut counter, &mut failed_transactions).await;
+            Ok(Self::make_state(counter, active, failed_transactions))
+        } else {
+            Ok(Self::make_state(counter, true, failed_transactions))
         }
-
-        Ok(Self::make_state(counter, bucket_active))
     }
 
     /// Wait for a spawned send task and merge its accounting into `counter`.
@@ -169,10 +169,12 @@ impl ReplicationSender {
     async fn join_send_task(
         send_task: JoinHandle<SendOutcome>,
         counter: &mut Vec<ResultResult>,
+        failed_transactions: &mut Vec<Transaction>,
     ) -> bool {
         match send_task.await {
             Ok(outcome) => {
                 counter.extend(outcome.counter);
+                failed_transactions.extend(outcome.failed_transactions);
                 outcome.bucket_active
             }
             Err(err) => {
@@ -184,10 +186,14 @@ impl ReplicationSender {
         }
     }
 
-    fn make_state(counter: Vec<ResultResult>, bucket_active: bool) -> SyncState {
+    fn make_state(
+        counter: Vec<ResultResult>,
+        bucket_active: bool,
+        failed_transactions: Vec<Transaction>,
+    ) -> SyncState {
         if !counter.is_empty() {
             if bucket_active {
-                SyncState::SyncedOrRemoved(counter)
+                SyncState::SyncedOrRemoved(counter, failed_transactions)
             } else {
                 SyncState::NotAvailable(counter)
             }
@@ -232,10 +238,9 @@ impl ReplicationSender {
         }
 
         let mut batch = Vec::with_capacity(vec.len());
-        let mut batch_sizes: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut batch_sizes = Vec::with_capacity(vec.len());
         let mut counter = Vec::new();
         let mut total_size = 0;
-        let mut processed_transactions = 0;
         for transaction in vec {
             debug!(
                 "Replicating transaction {}/{}/{:?}",
@@ -244,13 +249,12 @@ impl ReplicationSender {
 
             let record_to_sync =
                 Self::read_record(storage, settings, entry_name, &transaction).await;
-            processed_transactions += 1;
 
             match record_to_sync {
                 Ok(record_to_sync) => {
                     let record_size = record_to_sync.meta().content_length();
                     total_size += record_size;
-                    batch_sizes.insert(*transaction.timestamp(), record_size);
+                    batch_sizes.push((transaction.clone(), record_size));
                     batch.push((record_to_sync, transaction));
 
                     if total_size >= io_config.batch_max_size {
@@ -276,7 +280,6 @@ impl ReplicationSender {
             batch,
             batch_sizes,
             counter,
-            processed_transactions,
             log,
         }))
     }
@@ -296,7 +299,6 @@ impl ReplicationSender {
             batch,
             batch_sizes,
             mut counter,
-            processed_transactions,
             log,
         } = prepared;
 
@@ -307,27 +309,40 @@ impl ReplicationSender {
                 return SendOutcome {
                     counter,
                     bucket_active: false,
+                    failed_transactions: Vec::new(),
                 };
             }
         };
 
         let batch_size = batch.len() as u64;
+        let transactions: Vec<_> = batch
+            .iter()
+            .map(|(_, transaction)| transaction.clone())
+            .collect();
+        let mut failed_transactions = Vec::new();
+        let mut last_failed_transaction = None;
         match bucket.write_batch(&dst_entry_name, batch).await {
             Ok(map) => {
-                // Bytes successfully replicated are those whose
-                // timestamp is not reported as failed.
+                // Count bytes for each transaction not reported as failed.
                 let written_size: u64 = batch_sizes
                     .iter()
-                    .filter(|(timestamp, _)| !map.contains_key(*timestamp))
+                    .filter(|(transaction, _)| !map.contains_key(transaction))
                     .map(|(_, size)| *size)
                     .sum();
                 counter.push((Ok(()), batch_size - map.len() as u64, written_size));
-                for (timestamp, err) in map.into_iter() {
+                for (transaction, err) in map.into_iter() {
                     debug!(
-                        "Failed to replicate record {}/{}/{}: {:?}",
-                        src_bucket, entry_name, timestamp, err
+                        "Failed to replicate record {}/{}/{:?}: {:?}",
+                        src_bucket, entry_name, transaction, err
                     );
+
+                    if err.status == ErrorCode::Conflict {
+                        continue;
+                    }
+
                     counter.push((Err(err), 1, 0));
+                    failed_transactions.push(transaction.clone());
+                    last_failed_transaction = Some(transaction);
                 }
             }
             Err(err) => {
@@ -345,6 +360,14 @@ impl ReplicationSender {
             // remove processed transactions from the log
             match log.write().await {
                 Ok(mut log) => {
+                    let mut processed_transactions = 0;
+                    for sent_transaction in transactions {
+                        if Some(&sent_transaction) == last_failed_transaction.as_ref() {
+                            break;
+                        }
+                        processed_transactions += 1;
+                    }
+
                     if let Err(err) = log.pop_front(processed_transactions).await {
                         error!("Failed to remove transaction: {:?}", err);
                     }
@@ -359,6 +382,7 @@ impl ReplicationSender {
         SendOutcome {
             counter,
             bucket_active,
+            failed_transactions,
         }
     }
 
@@ -510,7 +534,7 @@ mod tests {
 
         assert_eq!(
             sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, 5)])
+            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, 5)], vec![])
         );
         assert_eq!(
             sender
@@ -548,7 +572,7 @@ mod tests {
 
         assert_eq!(
             sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, 5)])
+            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, 5)], vec![])
         );
     }
 
@@ -626,6 +650,68 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn test_active_bucket_batch_error_keeps_transactions_for_retry(
+        mut remote_bucket: MockRmBucket,
+        settings: ReplicationSettings,
+    ) {
+        remote_bucket
+            .expect_write_batch()
+            .with(
+                predicate::eq("test"),
+                predicate::function(|batch: &Vec<_>| batch.len() == 2),
+            )
+            .times(1)
+            .returning(|_, _| {
+                Err(ReductError::new(
+                    ErrorCode::InternalServerError,
+                    "body reset",
+                ))
+            });
+        remote_bucket.expect_is_active().return_const(true);
+        let mut sender = build_sender(remote_bucket, settings).await;
+        let transactions = vec![Transaction::WriteRecord(10), Transaction::WriteRecord(20)];
+        for transaction in &transactions {
+            imitate_write_record(&sender, transaction, 5).await;
+        }
+
+        sender.run().await.unwrap();
+        assert_eq!(log_front(&sender, "test").await, transactions);
+    }
+
+    #[rstest]
+    #[case(ErrorCode::TooEarly)]
+    #[case(ErrorCode::Conflict)]
+    #[tokio::test]
+    async fn test_remote_record_error_keeps_unconfirmed_transaction_for_retry(
+        mut remote_bucket: MockRmBucket,
+        settings: ReplicationSettings,
+        #[case] status: ErrorCode,
+    ) {
+        remote_bucket
+            .expect_write_batch()
+            .with(
+                predicate::eq("test"),
+                predicate::function(|batch: &Vec<_>| batch.len() == 2),
+            )
+            .times(1)
+            .returning(move |_, _| {
+                Ok(ErrorRecordMap::from_iter([(
+                    Transaction::WriteRecord(10),
+                    ReductError::new(status, "partial record"),
+                )]))
+            });
+        remote_bucket.expect_is_active().return_const(true);
+        let mut sender = build_sender(remote_bucket, settings).await;
+        let failed = Transaction::WriteRecord(10);
+        imitate_write_record(&sender, &failed, 5).await;
+        imitate_write_record(&sender, &Transaction::WriteRecord(20), 5).await;
+
+        sender.run().await.unwrap();
+        assert!(log_front(&sender, "test").await.contains(&failed));
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn test_replication_not_found(
         mut remote_bucket: MockRmBucket,
         settings: ReplicationSettings,
@@ -652,14 +738,17 @@ mod tests {
 
         assert_eq!(
             sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(vec![
-                (
-                    Err(not_found!("Entry 'test' not found in bucket 'src'")),
-                    1,
-                    0
-                ),
-                (Ok(()), 0, 0)
-            ]),
+            SyncState::SyncedOrRemoved(
+                vec![
+                    (
+                        Err(not_found!("Entry 'test' not found in bucket 'src'")),
+                        1,
+                        0
+                    ),
+                    (Ok(()), 0, 0)
+                ],
+                vec![]
+            ),
         );
         assert!(
             sender
@@ -718,7 +807,7 @@ mod tests {
         writer.send(Ok(None)).await.unwrap();
         assert_eq!(
             handle.await.unwrap().unwrap(),
-            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, 4)])
+            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, 4)], vec![])
         );
     }
 
@@ -763,16 +852,19 @@ mod tests {
 
         assert_eq!(
             sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(vec![
-                (
-                    Err(too_early!(
-                        "Record with timestamp 20 in src/test is still being written"
-                    )),
-                    1,
-                    0
-                ),
-                (Ok(()), 0, 0)
-            ])
+            SyncState::SyncedOrRemoved(
+                vec![
+                    (
+                        Err(too_early!(
+                            "Record with timestamp 20 in src/test is still being written"
+                        )),
+                        1,
+                        0
+                    ),
+                    (Ok(()), 0, 0)
+                ],
+                vec![]
+            )
         );
     }
 
@@ -784,7 +876,7 @@ mod tests {
     ) {
         remote_bucket.expect_write_batch().returning(|_, _| {
             Ok(ErrorRecordMap::from_iter(vec![(
-                10,
+                Transaction::WriteRecord(10),
                 ReductError::new(ErrorCode::Conflict, "AlreadyExists"),
             )]))
         });
@@ -799,10 +891,10 @@ mod tests {
 
         assert_eq!(
             sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(vec![
-                (Ok(()), 1, 5),
-                (Err(conflict!("AlreadyExists")), 1, 0)
-            ])
+            SyncState::SyncedOrRemoved(
+                vec![(Ok(()), 1, 5), (Err(conflict!("AlreadyExists")), 1, 0)],
+                vec![]
+            )
         );
         assert!(
             sender
@@ -817,6 +909,45 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "We remove all errored transactions"
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_error_accounting_distinguishes_transactions_at_same_timestamp(
+        mut remote_bucket: MockRmBucket,
+        settings: ReplicationSettings,
+    ) {
+        remote_bucket.expect_write_batch().returning(|_, _| {
+            Ok(ErrorRecordMap::from_iter([(
+                Transaction::UpdateRecord(10),
+                conflict!("Update failed"),
+            )]))
+        });
+        remote_bucket.expect_is_active().return_const(true);
+        let mut sender = build_sender(remote_bucket, settings).await;
+        imitate_write_record(&sender, &Transaction::WriteRecord(10), 5).await;
+        let log = sender
+            .log_map
+            .read()
+            .await
+            .unwrap()
+            .get("test")
+            .unwrap()
+            .clone();
+        log.write()
+            .await
+            .unwrap()
+            .push_back(Transaction::UpdateRecord(10))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sender.run().await.unwrap(),
+            SyncState::SyncedOrRemoved(
+                vec![(Ok(()), 1, 5), (Err(conflict!("Update failed")), 1, 0),],
+                vec![]
+            )
         );
     }
 
@@ -842,7 +973,10 @@ mod tests {
 
         assert_eq!(
             sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, IoConfig::default().batch_max_size + 1)])
+            SyncState::SyncedOrRemoved(
+                vec![(Ok(()), 1, IoConfig::default().batch_max_size + 1)],
+                vec![]
+            )
         );
         assert!(
             sender
@@ -920,7 +1054,7 @@ mod tests {
 
         assert_eq!(
             sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, 5), (Ok(()), 1, 5)]),
+            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, 5), (Ok(()), 1, 5)], vec![]),
             "the last pending send must be drained after the loop"
         );
         for entry in ["test", "test2"] {
@@ -1033,7 +1167,7 @@ mod tests {
         imitate_write_record_to(&sender, "a_ok", &Transaction::WriteRecord(20), 5).await;
         assert_eq!(
             sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, 5)])
+            SyncState::SyncedOrRemoved(vec![(Ok(()), 1, 5)], vec![])
         );
     }
 

@@ -43,7 +43,7 @@ impl ReplicationSourceIdentity {
 }
 
 /// Replication event to be synchronized.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Transaction {
     /// Write a record to a bucket (timestamp)
     WriteRecord(u64),

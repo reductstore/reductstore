@@ -6,8 +6,8 @@ use crate::core::internal_client::{
 };
 use crate::replication::remote_bucket::{ErrorRecordMap, RemoteBucketConfig};
 use crate::replication::{
-    ReplicationSourceIdentity, REPLICATION_LICENSE_HASH_HEADER, REPLICATION_NODE_ID_HEADER,
-    REPLICATION_STORE_ID_HEADER,
+    ReplicationSourceIdentity, Transaction, REPLICATION_LICENSE_HASH_HEADER,
+    REPLICATION_NODE_ID_HEADER, REPLICATION_STORE_ID_HEADER,
 };
 use async_compression::tokio::bufread::{GzipEncoder, ZstdEncoder};
 use async_stream::stream;
@@ -22,7 +22,6 @@ use reduct_base::msg::replication_api::ReplicationCompression;
 use reduct_base::unprocessable_entity;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::{Body, Client, Error, Method, Response};
-use std::collections::BTreeMap;
 use std::str::FromStr;
 
 // A wrapper around the Reduct client API to make it easier to mock.
@@ -258,8 +257,9 @@ impl BucketWrapper {
 
     fn parse_record_errors(
         response: Result<Response, Error>,
-    ) -> Result<BTreeMap<u64, ReductError>, ReductError> {
-        let mut failed_records = BTreeMap::new();
+        transaction: fn(u64) -> Transaction,
+    ) -> Result<ErrorRecordMap, ReductError> {
+        let mut failed_records = ErrorRecordMap::new();
         let response = check_response(response)?;
         let headers = response
             .headers()
@@ -276,7 +276,7 @@ impl BucketWrapper {
 
             let (status, message) = value.to_str().unwrap().split_once(',').unwrap();
             failed_records.insert(
-                record_ts,
+                transaction(record_ts),
                 ReductError::new(
                     status
                         .parse::<i16>()
@@ -387,7 +387,7 @@ impl ReductBucketApi for BucketWrapper {
         };
 
         let response = request.send().await;
-        Self::parse_record_errors(response)
+        Self::parse_record_errors(response, Transaction::WriteRecord)
     }
 
     async fn update_batch(
@@ -405,7 +405,7 @@ impl ReductBucketApi for BucketWrapper {
         );
 
         let response = request.headers(headers).send().await;
-        Self::parse_record_errors(response)
+        Self::parse_record_errors(response, Transaction::UpdateRecord)
     }
 
     fn server_url(&self) -> &str {
@@ -723,19 +723,21 @@ pub(super) mod tests {
     }
 
     #[rstest]
-    fn test_error_parsing() {
+    #[case(Transaction::WriteRecord, Transaction::WriteRecord(1))]
+    #[case(Transaction::UpdateRecord, Transaction::UpdateRecord(1))]
+    fn test_error_parsing(#[case] transaction: fn(u64) -> Transaction, #[case] key: Transaction) {
         let response = http::Response::builder()
             .header("x-reduct-error-1", "404,Not Found")
             .body(Bytes::new())
             .unwrap();
         let response = Ok(response).map(|r| r.into());
-        let failed_records = BucketWrapper::parse_record_errors(response).unwrap();
+        let failed_records = BucketWrapper::parse_record_errors(response, transaction).unwrap();
         assert_eq!(failed_records.len(), 1);
         assert_eq!(
-            failed_records.get(&1).unwrap().status(),
+            failed_records.get(&key).unwrap().status(),
             ErrorCode::NotFound
         );
-        assert_eq!(failed_records.get(&1).unwrap().message(), "Not Found");
+        assert_eq!(failed_records.get(&key).unwrap().message(), "Not Found");
     }
 
     #[rstest]
@@ -746,7 +748,7 @@ pub(super) mod tests {
             .body(Bytes::new())
             .unwrap();
         let response = Ok(response).map(|r| r.into());
-        let failed_records = BucketWrapper::parse_record_errors(response);
+        let failed_records = BucketWrapper::parse_record_errors(response, Transaction::WriteRecord);
         assert_eq!(
             failed_records.unwrap_err().status(),
             ErrorCode::UnprocessableEntity

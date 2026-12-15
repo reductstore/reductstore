@@ -254,7 +254,7 @@ impl ReplicationTask {
                 let sync_result = sender.run().await;
                 let pass_duration = pass_started.elapsed().as_secs_f64();
                 match sync_result {
-                    Ok(SyncState::SyncedOrRemoved(c)) => {
+                    Ok(SyncState::SyncedOrRemoved(c, _)) => {
                         thr_is_active.store(true, Ordering::Relaxed);
                         counter = Some(c);
                     }

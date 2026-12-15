@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use log::{debug, warn};
 use reduct_base::error::{ErrorCode, ReductError};
 use reduct_base::io::BoxedReadRecord;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 /// A state when the remote bucket is available.
 pub(in crate::replication::remote_bucket) struct BucketAvailableState {
@@ -77,6 +77,10 @@ impl RemoteBucketState for BucketAvailableState {
             }
         }
 
+        let original_writes: BTreeSet<_> = records_to_write
+            .iter()
+            .map(|record| record.meta().timestamp())
+            .collect();
         let error_map = if !records_to_update.is_empty() {
             match self
                 .bucket
@@ -108,27 +112,42 @@ impl RemoteBucketState for BucketAvailableState {
                         _ => return self.check_error_and_change_state(err),
                     }
 
-                    let mut error_map = BTreeMap::new();
+                    let mut error_map = ErrorRecordMap::new();
                     for record in &records_to_update {
-                        error_map.insert(record.meta().timestamp(), err.clone());
+                        error_map.insert(
+                            Transaction::UpdateRecord(record.meta().timestamp()),
+                            err.clone(),
+                        );
                     }
                     error_map
                 }
             }
         } else {
-            BTreeMap::new()
+            ErrorRecordMap::new()
         };
 
         // Write the records that failed to update with new records.
+        let mut retried_updates = BTreeSet::new();
         while let Some(record) = records_to_update.pop() {
-            if error_map.contains_key(&record.meta().timestamp()) {
+            let timestamp = record.meta().timestamp();
+            if error_map.contains_key(&Transaction::UpdateRecord(timestamp)) {
+                retried_updates.insert(timestamp);
                 records_to_write.push(record);
             }
         }
 
         if !records_to_write.is_empty() {
             match self.bucket.write_batch(entry_name, records_to_write).await {
-                Ok(error_map) => {
+                Ok(mut error_map) => {
+                    for timestamp in retried_updates {
+                        let write = Transaction::WriteRecord(timestamp);
+                        if let Some(err) = error_map.get(&write).cloned() {
+                            error_map.insert(Transaction::UpdateRecord(timestamp), err);
+                            if !original_writes.contains(&timestamp) {
+                                error_map.remove(&write);
+                            }
+                        }
+                    }
                     self.last_result = Ok(error_map);
                     self
                 }
@@ -327,7 +346,7 @@ mod tests {
     ) {
         bucket.expect_write_batch().returning(|_, _| {
             Ok(ErrorRecordMap::from_iter(vec![(
-                1u64,
+                Transaction::WriteRecord(1),
                 ReductError::new(ErrorCode::Conflict, "AlreadyExists"),
             )]))
         });
@@ -341,8 +360,14 @@ mod tests {
         let error_map = state.last_result().as_ref().unwrap();
 
         assert_eq!(error_map.len(), 1);
-        assert_eq!(error_map.get(&1).unwrap().status, ErrorCode::Conflict);
-        assert_eq!(error_map.get(&1).unwrap().message, "AlreadyExists");
+        assert_eq!(
+            error_map.get(&Transaction::WriteRecord(1)).unwrap().status,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            error_map.get(&Transaction::WriteRecord(1)).unwrap().message,
+            "AlreadyExists"
+        );
     }
 
     #[rstest]
@@ -355,7 +380,7 @@ mod tests {
         bucket.expect_update_batch().returning(|_, records| {
             assert_eq!(records.len(), 1);
             Ok(ErrorRecordMap::from_iter(vec![(
-                0u64,
+                Transaction::UpdateRecord(0),
                 ReductError::new(ErrorCode::NotFound, "Not found"),
             )]))
         });
@@ -377,6 +402,50 @@ mod tests {
             "we should not have any errors because wrote errored records"
         );
         assert!(state.is_available());
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn failed_update_retry_reports_original_transactions(
+        #[case] include_write: bool,
+        client: MockReductClientApi,
+        mut bucket: MockReductBucketApi,
+        record_to_update: (BoxedReadRecord, Transaction),
+    ) {
+        bucket.expect_update_batch().returning(|_, _| {
+            Ok(ErrorRecordMap::from_iter([(
+                Transaction::UpdateRecord(0),
+                ReductError::new(ErrorCode::NotFound, "Not found"),
+            )]))
+        });
+        bucket.expect_write_batch().returning(|_, _| {
+            Ok(ErrorRecordMap::from_iter([(
+                Transaction::WriteRecord(0),
+                ReductError::new(ErrorCode::Conflict, "Conflict"),
+            )]))
+        });
+        let state = Box::new(BucketAvailableState::new(
+            Box::new(client),
+            Box::new(bucket),
+        ));
+        let mut records = vec![record_to_update];
+        if include_write {
+            records.push(record_to_write());
+        }
+
+        let state = state.write_batch("test", records).await;
+        let errors = state.last_result().as_ref().unwrap();
+        assert_eq!(errors.len(), if include_write { 2 } else { 1 });
+        assert_eq!(
+            errors[&Transaction::UpdateRecord(0)].status,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            errors.contains_key(&Transaction::WriteRecord(0)),
+            include_write
+        );
     }
 
     #[rstest]
