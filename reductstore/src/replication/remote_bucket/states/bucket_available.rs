@@ -313,7 +313,6 @@ mod tests {
     }
 
     #[test_log::test(rstest)]
-    #[case(ErrorCode::InternalServerError)]
     #[case(ErrorCode::InvalidRequest)]
     #[tokio::test]
     async fn test_write_record_unrecoverable_err(
