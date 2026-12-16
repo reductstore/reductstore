@@ -88,7 +88,7 @@ struct RemoteBucketImpl {
     is_active: bool,
 }
 
-pub(super) type ErrorRecordMap = BTreeMap<u64, ReductError>;
+pub(super) type ErrorRecordMap = BTreeMap<Transaction, ReductError>;
 
 #[async_trait]
 pub(crate) trait RemoteBucket {

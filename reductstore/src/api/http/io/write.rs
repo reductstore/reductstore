@@ -3,6 +3,7 @@
 
 use crate::api::components::CLIENT_IP_HEADER;
 use crate::api::http::entry::common::parse_content_length_from_header;
+use crate::api::http::utils::{read_batch_chunk, write_batch_chunk};
 use crate::api::http::Components;
 use crate::api::http::{HttpError, StateKeeper};
 use crate::api::limits::limit_scope_from_client_ip;
@@ -25,12 +26,11 @@ use reduct_base::batch::v2::{
 };
 use reduct_base::error::ReductError;
 use reduct_base::io::{RecordMeta, WriteRecord};
-use reduct_base::{bad_request, internal_server_error, unprocessable_entity};
+use reduct_base::{internal_server_error, unprocessable_entity};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
 
 struct WriteContext {
     entry_name: String,
@@ -202,57 +202,36 @@ async fn receive_body_and_write_records(
     mut rx_writer: Receiver<WriteContext>,
 ) -> Result<(), ReductError> {
     let mut chunk = Bytes::new();
-
-    let mut read_chunk = async || -> Result<Bytes, ReductError> {
-        if total_content_len == 0 {
-            // it makes the code simpler to handle the last empty chunk case and empty records
-            return Ok(Bytes::new());
-        }
-        match timeout(components.cfg.io_conf.operation_timeout, stream.next())
-            .await
-            .map_err(|_| bad_request!("Timeout while receiving data"))?
-        {
-            Some(Ok(data_chunk)) => {
-                total_content_len -= data_chunk.len() as i64;
-                Ok(data_chunk)
-            }
-            Some(Err(e)) => Err(bad_request!("Error while receiving data chunk: {}", e)),
-            None => Err(bad_request!(
-                "Content is shorter than expected: no more data to read"
-            )),
-        }
-    };
+    let io_timeout = components.cfg.io_conf.operation_timeout;
 
     while let Some(mut ctx) = rx_writer.recv().await {
         let mut written = 0;
 
-        if chunk.is_empty() {
-            chunk = read_chunk().await?
-        }
+        let mut next_chunk = if chunk.is_empty() {
+            read_batch_chunk(stream, &mut total_content_len, io_timeout).await
+        } else {
+            Ok(chunk)
+        };
 
         loop {
-            match write_chunk(
-                &mut ctx.writer,
-                chunk,
+            match write_batch_chunk(
+                ctx.writer.as_mut(),
+                next_chunk,
                 &mut written,
                 ctx.header.header.content_length.clone(),
-                components.cfg.io_conf.operation_timeout,
+                io_timeout,
             )
             .await
             {
                 Ok(None) => {
                     // chunk is written but record is not finished yet
-                    chunk = read_chunk().await?;
+                    next_chunk = read_batch_chunk(stream, &mut total_content_len, io_timeout).await;
                     continue;
                 }
                 Ok(Some(rest)) => {
                     // finish writing the current record and start a new one
                     // finished writing the current record
-                    if let Err(err) = ctx
-                        .writer
-                        .send_timeout(Ok(None), components.cfg.io_conf.operation_timeout)
-                        .await
-                    {
+                    if let Err(err) = ctx.writer.send_timeout(Ok(None), io_timeout).await {
                         debug!("Timeout while sending EOF: {}", err);
                     }
 
@@ -318,26 +297,6 @@ async fn spawn_getting_writers(
     Ok((rx_writer, spawn_handler))
 }
 
-async fn write_chunk(
-    writer: &mut Box<dyn WriteRecord + Sync + Send>,
-    chunk: Bytes,
-    written: &mut usize,
-    content_size: u64,
-    io_timeout: std::time::Duration,
-) -> Result<Option<Bytes>, ReductError> {
-    let to_write = content_size - *written as u64;
-    *written += chunk.len();
-    let (chunk, rest) = if (chunk.len() as u64) < to_write {
-        (chunk, None)
-    } else {
-        let chuck_to_write = chunk.slice(0..to_write as usize);
-        (chuck_to_write, Some(chunk.slice(to_write as usize..)))
-    };
-
-    writer.send_timeout(Ok(Some(chunk)), io_timeout).await?;
-    Ok(rest)
-}
-
 async fn start_writing(
     bucket_name: &str,
     entry_name: &str,
@@ -382,10 +341,9 @@ mod tests {
     use futures_util::stream;
     use reduct_base::batch::v2::encode_entry_name;
     use reduct_base::error::ErrorCode;
-    use reduct_base::io::ReadRecord;
-    use reduct_base::io::WriteRecord;
+    use reduct_base::io::{ReadRecord, WriteChunk, WriteRecord};
     use reduct_base::msg::replication_api::ReplicationMode;
-    use reduct_base::Labels;
+    use reduct_base::{bad_request, Labels};
     use rstest::rstest;
     use std::sync::{Arc as StdArc, Mutex};
     use std::time::Duration;
@@ -620,25 +578,23 @@ mod tests {
     }
 
     struct TestWriter {
-        chunks: StdArc<Mutex<Vec<Bytes>>>,
+        chunks: StdArc<Mutex<Vec<WriteChunk>>>,
         fail: bool,
     }
 
     #[async_trait::async_trait]
     impl WriteRecord for TestWriter {
-        async fn send(&mut self, chunk: reduct_base::io::WriteChunk) -> Result<(), ReductError> {
+        async fn send(&mut self, chunk: WriteChunk) -> Result<(), ReductError> {
+            self.chunks.lock().unwrap().push(chunk);
             if self.fail {
                 return Err(bad_request!("Simulated write error"));
-            }
-            if let Ok(Some(bytes)) = chunk {
-                self.chunks.lock().unwrap().push(bytes);
             }
             Ok(())
         }
 
         async fn send_timeout(
             &mut self,
-            chunk: reduct_base::io::WriteChunk,
+            chunk: WriteChunk,
             _timeout: Duration,
         ) -> Result<(), ReductError> {
             self.send(chunk).await
@@ -665,9 +621,9 @@ mod tests {
             fail: false,
         });
         let mut written = 0;
-        let rest = write_chunk(
-            &mut writer,
-            Bytes::from("abcdef"),
+        let rest = write_batch_chunk(
+            writer.as_mut(),
+            Ok(Bytes::from("abcdef")),
             &mut written,
             4,
             Duration::from_secs(1),
@@ -678,7 +634,10 @@ mod tests {
 
         assert_eq!(rest, Bytes::from("ef"));
         assert_eq!(written, 6);
-        assert_eq!(chunks.lock().unwrap().as_slice(), &[Bytes::from("abcd")]);
+        assert_eq!(
+            chunks.lock().unwrap().as_slice(),
+            &[Ok(Some(Bytes::from("abcd")))]
+        );
     }
 
     #[tokio::test]
@@ -689,9 +648,9 @@ mod tests {
             fail: false,
         });
         let mut written = 0;
-        let rest = write_chunk(
-            &mut writer,
-            Bytes::from("abcd"),
+        let rest = write_batch_chunk(
+            writer.as_mut(),
+            Ok(Bytes::from("abcd")),
             &mut written,
             10,
             Duration::from_secs(1),
@@ -701,7 +660,10 @@ mod tests {
 
         assert!(rest.is_none());
         assert_eq!(written, 4);
-        assert_eq!(chunks.lock().unwrap().as_slice(), &[Bytes::from("abcd")]);
+        assert_eq!(
+            chunks.lock().unwrap().as_slice(),
+            &[Ok(Some(Bytes::from("abcd")))]
+        );
     }
 
     #[tokio::test]
@@ -712,9 +674,9 @@ mod tests {
             fail: true,
         });
         let mut written = 0;
-        let err = write_chunk(
-            &mut writer,
-            Bytes::from("abcd"),
+        let err = write_batch_chunk(
+            writer.as_mut(),
+            Ok(Bytes::from("abcd")),
             &mut written,
             4,
             Duration::from_secs(1),
@@ -732,8 +694,9 @@ mod tests {
         let keeper = keeper.await;
         let components = keeper.get_anonymous().await.unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let chunks = StdArc::new(Mutex::new(Vec::new()));
         let writer: Box<dyn WriteRecord + Sync + Send> = Box::new(TestWriter {
-            chunks: StdArc::new(Mutex::new(Vec::new())),
+            chunks: StdArc::clone(&chunks),
             fail: false,
         });
 
@@ -758,17 +721,27 @@ mod tests {
             err,
             bad_request!("Content is shorter than expected: no more data to read")
         );
+        assert_eq!(
+            chunks.lock().unwrap().as_slice(),
+            &[Ok(Some(Bytes::from("abc"))), Err(err)]
+        );
     }
 
     #[rstest]
+    #[case(false)]
+    #[case(true)]
     #[tokio::test]
-    async fn test_receive_body_and_write_records_chunk_error(#[future] keeper: Arc<StateKeeper>) {
+    async fn test_receive_body_and_write_records_chunk_error(
+        #[future] keeper: Arc<StateKeeper>,
+        #[case] fail: bool,
+    ) {
         let keeper = keeper.await;
         let components = keeper.get_anonymous().await.unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let chunks = StdArc::new(Mutex::new(Vec::new()));
         let writer: Box<dyn WriteRecord + Sync + Send> = Box::new(TestWriter {
-            chunks: StdArc::new(Mutex::new(Vec::new())),
-            fail: false,
+            chunks: StdArc::clone(&chunks),
+            fail,
         });
 
         tx.send(WriteContext {
@@ -794,5 +767,6 @@ mod tests {
             err,
             bad_request!("Error while receiving data chunk: [BadRequest] Simulated chunk error")
         );
+        assert_eq!(chunks.lock().unwrap().as_slice(), &[Err(err)]);
     }
 }

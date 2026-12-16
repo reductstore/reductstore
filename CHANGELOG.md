@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 1.21.10 - 2026-12-15
+
+### Fixed
+
+- Preserve replication transactions after interrupted batch requests and allow retrying interrupted writes, [#1774](https://github.com/reductstore/reductstore/pull/1774)
+
 ### Changed
 
 - Update Rust dependencies, [PR-1775](https://github.com/reductstore/reductstore/pull/1775)
