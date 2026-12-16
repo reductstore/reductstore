@@ -38,6 +38,7 @@ type ResultResult = (Result<(), ReductError>, u64, u64);
 #[derive(Debug, PartialEq)]
 pub(super) enum SyncState {
     SyncedOrRemoved(Vec<ResultResult>, Vec<Transaction>),
+    Retry(Vec<ResultResult>, Vec<Transaction>),
     NotAvailable(Vec<ResultResult>),
     NoTransactions,
     BrokenLog(String),
@@ -48,6 +49,7 @@ pub(super) enum SyncState {
 struct SendOutcome {
     counter: Vec<ResultResult>,
     bucket_active: bool,
+    retry: bool,
     failed_transactions: Vec<Transaction>,
 }
 
@@ -124,6 +126,7 @@ impl ReplicationSender {
 
         let mut counter = Vec::new();
         let mut failed_transactions = Vec::new();
+        let mut retry = false;
         let mut send_task: Option<JoinHandle<SendOutcome>> = None;
 
         for entry_name in entries.iter() {
@@ -139,11 +142,13 @@ impl ReplicationSender {
             .await;
 
             if let Some(task) = send_task.take() {
-                if !Self::join_send_task(task, &mut counter, &mut failed_transactions).await {
+                if !Self::join_send_task(task, &mut counter, &mut failed_transactions, &mut retry)
+                    .await
+                {
                     // The remote bucket is not available: stop the pass, the
                     // remaining transactions (including the freshly prepared
                     // batch) stay in their logs.
-                    return Ok(Self::make_state(counter, false, failed_transactions));
+                    return Ok(Self::make_state(counter, false, retry, failed_transactions));
                 }
             }
 
@@ -165,10 +170,17 @@ impl ReplicationSender {
 
         // wait for the last send
         if let Some(task) = send_task.take() {
-            let active = Self::join_send_task(task, &mut counter, &mut failed_transactions).await;
-            Ok(Self::make_state(counter, active, failed_transactions))
+            let active =
+                Self::join_send_task(task, &mut counter, &mut failed_transactions, &mut retry)
+                    .await;
+            Ok(Self::make_state(
+                counter,
+                active,
+                retry,
+                failed_transactions,
+            ))
         } else {
-            Ok(Self::make_state(counter, true, failed_transactions))
+            Ok(Self::make_state(counter, true, retry, failed_transactions))
         }
     }
 
@@ -178,11 +190,13 @@ impl ReplicationSender {
         send_task: JoinHandle<SendOutcome>,
         counter: &mut Vec<ResultResult>,
         failed_transactions: &mut Vec<Transaction>,
+        retry: &mut bool,
     ) -> bool {
         match send_task.await {
             Ok(outcome) => {
                 counter.extend(outcome.counter);
                 failed_transactions.extend(outcome.failed_transactions);
+                *retry |= outcome.retry;
                 outcome.bucket_active
             }
             Err(err) => {
@@ -197,11 +211,16 @@ impl ReplicationSender {
     fn make_state(
         counter: Vec<ResultResult>,
         bucket_active: bool,
+        retry: bool,
         failed_transactions: Vec<Transaction>,
     ) -> SyncState {
         if !counter.is_empty() {
             if bucket_active {
-                SyncState::SyncedOrRemoved(counter, failed_transactions)
+                if retry {
+                    SyncState::Retry(counter, failed_transactions)
+                } else {
+                    SyncState::SyncedOrRemoved(counter, failed_transactions)
+                }
             } else {
                 SyncState::NotAvailable(counter)
             }
@@ -330,6 +349,7 @@ impl ReplicationSender {
                 return SendOutcome {
                     counter,
                     bucket_active: false,
+                    retry: false,
                     failed_transactions: Vec::new(),
                 };
             }
@@ -338,6 +358,7 @@ impl ReplicationSender {
         let batch_size = batch.len() as u64;
         let mut failed_transactions = Vec::new();
         let mut acknowledged_prefix = local_ack_limit;
+        let mut retry = false;
         match bucket.write_batch(&dst_entry_name, batch).await {
             Ok(map) => {
                 let mut written_size = 0;
@@ -368,6 +389,7 @@ impl ReplicationSender {
             Err(err) => {
                 // A failed request confirms no transactions, even if the bucket is still active.
                 acknowledged_prefix = 0;
+                retry = true;
                 debug!(
                     "Failed to replicate batch of records from {}/{} {:?}",
                     src_bucket, entry_name, err
@@ -395,6 +417,7 @@ impl ReplicationSender {
         SendOutcome {
             counter,
             bucket_active,
+            retry,
             failed_transactions,
         }
     }
@@ -699,7 +722,7 @@ mod tests {
 
         assert_eq!(
             sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(vec![(Err(err), 2, 0)], vec![])
+            SyncState::Retry(vec![(Err(err), 2, 0)], vec![])
         );
         assert_eq!(log_front(&sender, "test").await, transactions);
         assert_eq!(

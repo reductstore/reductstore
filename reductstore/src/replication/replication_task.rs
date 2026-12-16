@@ -258,6 +258,15 @@ impl ReplicationTask {
                         thr_is_active.store(true, Ordering::Relaxed);
                         counter = Some(c);
                     }
+                    Ok(SyncState::Retry(c, _)) => {
+                        thr_is_active.store(true, Ordering::Relaxed);
+                        counter = Some(c);
+                        ReplicationTask::sleep_with_stop(
+                            &thr_stop_flag,
+                            thr_system_options.remote_bucket_unavailable_timeout,
+                        )
+                        .await;
+                    }
                     Ok(SyncState::NotAvailable(c)) => {
                         thr_is_active.store(false, Ordering::Relaxed);
                         counter = Some(c);
@@ -789,6 +798,60 @@ mod tests {
                 }
             }
         )
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_active_request_error_waits_before_retry(
+        mut remote_bucket: MockRmBucket,
+        notification: TransactionNotification,
+        settings: ReplicationSettings,
+        path: PathBuf,
+    ) {
+        let (attempts, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut count = 0;
+        remote_bucket.expect_write_batch().returning(move |_, _| {
+            count += 1;
+            attempts.send(count).unwrap();
+            if count == 1 {
+                Err(ReductError::new(
+                    reduct_base::error::ErrorCode::InvalidRequest,
+                    "connection reset",
+                ))
+            } else {
+                Ok(ErrorRecordMap::new())
+            }
+        });
+        remote_bucket.expect_is_active().return_const(true);
+        let mut replication = build_replication(path, remote_bucket, settings).await;
+        replication.notify(notification).await.unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), received.recv())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), received.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(replication.info().await.unwrap().pending_records, 1);
+        assert!(replication.info().await.unwrap().is_active);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(7), received.recv())
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !transaction_log_is_empty(&replication).await {
+                tokio_sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[rstest]
