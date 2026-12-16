@@ -710,6 +710,42 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn test_bucket_lock_timeout_keeps_transactions_for_retry(
+        remote_bucket: MockRmBucket,
+        settings: ReplicationSettings,
+    ) {
+        let sender = build_sender(remote_bucket, settings).await;
+        let transaction = Transaction::WriteRecord(10);
+        imitate_write_record(&sender, &transaction, 5).await;
+        let prepared = ReplicationSender::prepare_batch(
+            &sender.log_map,
+            &sender.storage,
+            &sender.settings,
+            &sender.io_config,
+            "test",
+        )
+        .await
+        .ok()
+        .unwrap()
+        .unwrap();
+
+        let guard = sender.bucket.write().await.unwrap();
+        let outcome = ReplicationSender::send_batch(
+            Arc::clone(&sender.bucket),
+            prepared,
+            sender.settings.src_bucket.clone(),
+        )
+        .await;
+        drop(guard);
+
+        assert!(!outcome.bucket_active);
+        assert!(outcome.counter.is_empty());
+        assert!(outcome.failed_transactions.is_empty());
+        assert_eq!(log_front(&sender, "test").await, vec![transaction]);
+    }
+
+    #[rstest]
     #[case(ErrorCode::TooEarly)]
     #[tokio::test]
     async fn test_remote_record_error_keeps_unconfirmed_transaction_for_retry(
