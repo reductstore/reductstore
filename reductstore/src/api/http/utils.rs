@@ -3,16 +3,18 @@
 
 use crate::api::http::HttpError;
 use crate::storage::engine::MAX_IO_BUFFER_SIZE;
+use axum::body::BodyDataStream;
 use axum::http::header::CONTENT_DISPOSITION;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum_extra::headers::{ContentLength, HeaderMapExt};
 use bytes::Bytes;
 use futures_util::Future;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use hyper::header::CONTENT_TYPE;
+use log::debug;
 use reduct_base::error::ReductError;
 use reduct_base::io::{BoxedReadRecord, RecordMeta, WriteRecord};
-use reduct_base::{internal_server_error, unprocessable_entity};
+use reduct_base::{bad_request, internal_server_error, unprocessable_entity};
 use std::collections::Bound::Included;
 use std::collections::{Bound, VecDeque};
 use std::io::SeekFrom::Start;
@@ -20,26 +22,66 @@ use std::ops::DerefMut;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::time::timeout;
 
-pub(super) async fn write_chunk(
-    writer: &mut Box<dyn WriteRecord + Sync + Send>,
-    chunk: Bytes,
+pub(super) async fn read_batch_chunk(
+    stream: &mut BodyDataStream,
+    remaining: &mut i64,
+    io_timeout: Duration,
+) -> Result<Bytes, ReductError> {
+    if *remaining == 0 {
+        // Empty records need no further reads from the stream.
+        return Ok(Bytes::new());
+    }
+
+    match timeout(io_timeout, stream.next())
+        .await
+        .map_err(|_| bad_request!("Timeout while receiving data"))?
+    {
+        Some(Ok(chunk)) => {
+            *remaining -= chunk.len() as i64;
+            Ok(chunk)
+        }
+        Some(Err(err)) => Err(bad_request!("Error while receiving data chunk: {}", err)),
+        None => Err(bad_request!(
+            "Content is shorter than expected: no more data to read"
+        )),
+    }
+}
+
+pub(super) async fn write_batch_chunk(
+    writer: &mut (dyn WriteRecord + Sync + Send),
+    chunk: Result<Bytes, ReductError>,
     written: &mut usize,
     content_size: u64,
-    io_timeout: std::time::Duration,
+    io_timeout: Duration,
 ) -> Result<Option<Bytes>, ReductError> {
-    let to_write = content_size - *written as u64;
-    *written += chunk.len();
-    let (chunk, rest) = if (chunk.len() as u64) < to_write {
-        (chunk, None)
-    } else {
-        let chunk_to_write = chunk.slice(0..to_write as usize);
-        (chunk_to_write, Some(chunk.slice(to_write as usize..)))
-    };
+    match chunk {
+        Ok(chunk) => {
+            let to_write = content_size - *written as u64;
+            *written += chunk.len();
+            let (chunk, rest) = if (chunk.len() as u64) < to_write {
+                (chunk, None)
+            } else {
+                let to_write = to_write as usize;
+                (chunk.slice(..to_write), Some(chunk.slice(to_write..)))
+            };
 
-    writer.send_timeout(Ok(Some(chunk)), io_timeout).await?;
-    Ok(rest)
+            writer.send_timeout(Ok(Some(chunk)), io_timeout).await?;
+            Ok(rest)
+        }
+        Err(err) => {
+            if let Err(write_err) = writer.send_timeout(Err(err.clone()), io_timeout).await {
+                debug!(
+                    "Failed to forward batch body error to writer: {}",
+                    write_err
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 pub(super) fn make_headers_from_reader(meta: &RecordMeta) -> HeaderMap {

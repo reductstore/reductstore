@@ -2,10 +2,7 @@
 // Licensed under the Apache License, Version 2.0
 
 use crate::api::components::CLIENT_IP_HEADER;
-use crate::api::http::utils::write_chunk;
-use crate::api::http::{
-    check_and_get_force_sync, sync_entry, Components, HttpError, SYNC_WRITE_HEADER,
-};
+use crate::api::http::{check_and_get_force_sync, sync_entry, Components, HttpError};
 use crate::auth::policy::WriteAccessPolicy;
 use axum::body::{Body, BodyDataStream};
 use axum::extract::{Path, State};
@@ -15,6 +12,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 
 use crate::api::http::entry::common::{err_to_batched_header, parse_content_length_from_header};
+use crate::api::http::utils::{read_batch_chunk, write_batch_chunk};
 use crate::api::http::StateKeeper;
 use crate::api::limits::limit_scope_from_client_ip;
 use crate::replication::{Transaction, TransactionNotification};
@@ -23,12 +21,11 @@ use log::debug;
 use reduct_base::batch::{parse_batched_header, sort_headers_by_time, RecordHeader};
 use reduct_base::error::ReductError;
 use reduct_base::io::{RecordMeta, WriteRecord};
-use reduct_base::{bad_request, internal_server_error, unprocessable_entity};
+use reduct_base::{internal_server_error, unprocessable_entity};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
 
 struct WriteContext {
     time: u64,
@@ -151,55 +148,35 @@ async fn receive_body_and_write_records(
     mut rx_writer: Receiver<WriteContext>,
 ) -> Result<(), ReductError> {
     let mut chunk = Bytes::new();
-
-    let mut read_chunk = async || -> Result<Bytes, ReductError> {
-        if total_content_len == 0 {
-            // it makes the code simpler to handle the last empty chunk case and empty records
-            return Ok(Bytes::new());
-        }
-        match timeout(components.cfg.io_conf.operation_timeout, stream.next())
-            .await
-            .map_err(|_| bad_request!("Timeout while receiving data"))?
-        {
-            Some(Ok(data_chunk)) => {
-                total_content_len -= data_chunk.len() as i64;
-                Ok(data_chunk)
-            }
-            Some(Err(e)) => Err(bad_request!("Error while receiving data chunk: {}", e)),
-            None => Err(bad_request!(
-                "Content is shorter than expected: no more data to read"
-            )),
-        }
-    };
+    let io_timeout = components.cfg.io_conf.operation_timeout;
 
     while let Some(mut ctx) = rx_writer.recv().await {
         let mut written = 0;
 
-        if chunk.is_empty() {
-            chunk = read_chunk().await?
-        }
+        let mut next_chunk = if chunk.is_empty() {
+            read_batch_chunk(stream, &mut total_content_len, io_timeout).await
+        } else {
+            Ok(chunk)
+        };
 
         loop {
-            match write_chunk(
-                &mut ctx.writer,
-                chunk,
+            match write_batch_chunk(
+                ctx.writer.as_mut(),
+                next_chunk,
                 &mut written,
                 ctx.header.content_length.clone(),
-                components.cfg.io_conf.operation_timeout,
+                io_timeout,
             )
             .await
             {
                 Ok(None) => {
                     // chunk is written but record is not finished yet
-                    chunk = read_chunk().await?;
+                    next_chunk = read_batch_chunk(stream, &mut total_content_len, io_timeout).await;
                     continue;
                 }
                 Ok(Some(rest)) => {
                     // finish writing the current record and start a new one
-                    // finished writing the current record
-                    ctx.writer
-                        .send_timeout(Ok(None), components.cfg.io_conf.operation_timeout)
-                        .await?;
+                    ctx.writer.send_timeout(Ok(None), io_timeout).await?;
 
                     notify_replication_write(&components, bucket, &entry_name, &ctx).await?;
                     chunk = rest;
@@ -322,6 +299,7 @@ mod tests {
     use crate::api::http::tests::{headers, ingress_limited_keeper, keeper, path_to_entry_1};
     use axum_extra::headers::HeaderValue;
     use futures_util::stream;
+    use reduct_base::bad_request;
     use reduct_base::error::ErrorCode;
     use reduct_base::io::ReadRecord;
     use reduct_base::msg::replication_api::ReplicationMode;
@@ -783,6 +761,68 @@ mod tests {
             err,
             bad_request!("Error while receiving data chunk: [BadRequest] Simulated chunk error")
         );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aborted_batch_allows_retry_of_interrupted_record(
+        #[future] keeper: Arc<StateKeeper>,
+        mut headers: HeaderMap,
+        path_to_entry_1: Path<HashMap<String, String>>,
+    ) {
+        let keeper = keeper.await;
+        let components = keeper.get_anonymous().await.unwrap();
+        headers.insert("content-length", "8".parse().unwrap());
+        headers.insert("x-reduct-time-1", "4,text/plain".parse().unwrap());
+        headers.insert("x-reduct-time-2", "4,text/plain".parse().unwrap());
+
+        let body = Body::from_stream(stream::iter(vec![
+            Ok::<Bytes, ReductError>(Bytes::from("abcde")),
+            Err(bad_request!("connection reset")),
+        ]));
+        let err = write_batched_records(
+            State(Arc::clone(&keeper)),
+            headers.clone(),
+            Path(path_to_entry_1.0.clone()),
+            body,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            err.into_inner(),
+            bad_request!("Error while receiving data chunk: [BadRequest] connection reset")
+        );
+
+        let bucket = components
+            .storage
+            .get_bucket("bucket-1")
+            .await
+            .unwrap()
+            .upgrade_and_unwrap();
+        let mut complete = bucket.begin_read("entry-1", 1).await.unwrap();
+        assert_eq!(complete.read_chunk().unwrap(), Ok(Bytes::from("abcd")));
+        let err = bucket.begin_read("entry-1", 2).await.err().unwrap();
+        assert_eq!(err.status(), ErrorCode::InternalServerError);
+
+        let response = write_batched_records(
+            State(keeper),
+            headers,
+            path_to_entry_1,
+            Body::from("wxyzefgh"),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        assert!(response.headers()["x-reduct-error-1"]
+            .to_str()
+            .unwrap()
+            .starts_with("409,"));
+        assert!(!response.headers().contains_key("x-reduct-error-2"));
+        let mut complete = bucket.begin_read("entry-1", 1).await.unwrap();
+        assert_eq!(complete.read_chunk().unwrap(), Ok(Bytes::from("abcd")));
+        let mut retried = bucket.begin_read("entry-1", 2).await.unwrap();
+        assert_eq!(retried.read_chunk().unwrap(), Ok(Bytes::from("efgh")));
     }
 
     #[rstest]
