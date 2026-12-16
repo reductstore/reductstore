@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Update Rust dependencies
+- Update Rust dependencies, [PR-1775](https://github.com/reductstore/reductstore/pull/1775)
 
 ## 1.21.9 - 2026-12-08
 
