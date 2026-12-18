@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Publish entry mutations atomically for read-only replicas, [PR-1637](https://github.com/reductstore/reductstore/pull/1637) by @atimin
 - Replace formatted `ReductError` constructors with error macros, [PR-1631](https://github.com/reductstore/reductstore/pull/1631) by @vintcessun
 
+## 1.21.11 - 2026-12-18
+
+### Fixed
+
+- Prevent replication batches with repeated record timestamps from failing with HTTP 422, [#1777](https://github.com/reductstore/reductstore/pull/1777)
+
 ## 1.21.10 - 2026-12-15
 
 ### Fixed
