@@ -273,11 +273,10 @@ impl ReplicationSender {
         let mut first_local_retry = None;
         let mut timestamps = HashSet::new();
         for (log_index, transaction) in vec.into_iter().enumerate() {
-            // Repeated timestamps must be sent in separate batches to preserve transaction order.
-            if !timestamps.insert(*transaction.timestamp()) {
-                break;
-            }
             examined_transactions = log_index + 1;
+            if timestamps.contains(transaction.timestamp()) {
+                continue;
+            }
             debug!(
                 "Replicating transaction {}/{}/{:?}",
                 settings.src_bucket, entry_name, transaction
@@ -295,6 +294,7 @@ impl ReplicationSender {
                         transaction: transaction.clone(),
                         size: record_size,
                     });
+                    timestamps.insert(*transaction.timestamp());
                     batch.push((record_to_sync, transaction));
 
                     if total_size >= io_config.batch_max_size {
@@ -1007,6 +1007,13 @@ mod tests {
                         1,
                         0
                     ),
+                    (
+                        Err(too_early!(
+                            "Record with timestamp 20 in src/test is still being written"
+                        )),
+                        1,
+                        0
+                    ),
                     (Ok(()), 1, 5)
                 ],
                 vec![]
@@ -1060,74 +1067,77 @@ mod tests {
     }
 
     #[rstest]
+    #[case(None)]
+    #[case(Some(ErrorCode::TooEarly))]
+    #[case(Some(ErrorCode::Conflict))]
     #[tokio::test]
-    async fn test_repeated_timestamps_are_sent_in_log_order(
+    async fn test_repeated_timestamps_are_coalesced(
         mut remote_bucket: MockRmBucket,
         settings: ReplicationSettings,
+        #[case] error: Option<ErrorCode>,
     ) {
-        let mut sequence = mockall::Sequence::new();
         remote_bucket
             .expect_write_batch()
             .times(1)
-            .in_sequence(&mut sequence)
-            .returning(|_, batch| {
+            .returning(move |_, batch| {
                 assert_eq!(
                     batch.into_iter().map(|(_, tx)| tx).collect::<Vec<_>>(),
                     vec![Transaction::WriteRecord(10), Transaction::WriteRecord(20)]
                 );
-                Ok(ErrorRecordMap::new())
-            });
-        remote_bucket
-            .expect_write_batch()
-            .times(1)
-            .in_sequence(&mut sequence)
-            .returning(|_, batch| {
-                assert_eq!(
-                    batch.into_iter().map(|(_, tx)| tx).collect::<Vec<_>>(),
-                    vec![Transaction::UpdateRecord(10)]
-                );
-                Ok(ErrorRecordMap::from_iter([(
-                    Transaction::UpdateRecord(10),
-                    too_early!("Update failed"),
-                )]))
+                Ok(error
+                    .map(|status| {
+                        (
+                            Transaction::WriteRecord(10),
+                            ReductError::new(status, "failed"),
+                        )
+                    })
+                    .into_iter()
+                    .collect())
             });
         remote_bucket.expect_is_active().return_const(true);
         let mut sender = build_sender(remote_bucket, settings).await;
         imitate_write_record(&sender, &Transaction::WriteRecord(10), 5).await;
         imitate_write_record(&sender, &Transaction::WriteRecord(20), 5).await;
         append_transaction(&sender, "test", Transaction::UpdateRecord(10)).await;
+        append_transaction(&sender, "test", Transaction::WriteRecord(10)).await;
 
-        assert_eq!(
-            sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(vec![(Ok(()), 2, 10)], vec![])
-        );
-        assert_eq!(
-            log_front(&sender, "test").await,
-            vec![Transaction::UpdateRecord(10)]
-        );
-
-        assert_eq!(
-            sender.run().await.unwrap(),
-            SyncState::SyncedOrRemoved(
-                vec![(Ok(()), 0, 0), (Err(too_early!("Update failed")), 1, 0),],
-                vec![Transaction::UpdateRecord(10)]
-            )
-        );
-        assert_eq!(
-            log_front(&sender, "test").await,
-            vec![Transaction::UpdateRecord(10)]
-        );
+        let result = sender.run().await.unwrap();
+        if error == Some(ErrorCode::TooEarly) {
+            assert_eq!(
+                result,
+                SyncState::SyncedOrRemoved(
+                    vec![(Ok(()), 1, 5), (Err(too_early!("failed")), 1, 0)],
+                    vec![Transaction::WriteRecord(10)]
+                )
+            );
+            assert_eq!(
+                log_front(&sender, "test").await,
+                vec![
+                    Transaction::WriteRecord(10),
+                    Transaction::WriteRecord(20),
+                    Transaction::UpdateRecord(10),
+                    Transaction::WriteRecord(10)
+                ]
+            );
+        } else {
+            let count = if error.is_some() { 1 } else { 2 };
+            assert_eq!(
+                result,
+                SyncState::SyncedOrRemoved(vec![(Ok(()), count, count * 5)], vec![])
+            );
+            assert!(log_front(&sender, "test").await.is_empty());
+        }
     }
 
     #[rstest]
     #[tokio::test]
-    async fn test_repeated_timestamp_after_local_failure_preserves_log_prefix(
+    async fn test_repeated_timestamp_after_not_found_is_read_again(
         mut remote_bucket: MockRmBucket,
         settings: ReplicationSettings,
     ) {
         remote_bucket
             .expect_write_batch()
-            .times(2)
+            .times(1)
             .returning(|_, batch| {
                 assert!(batch.is_empty());
                 Ok(ErrorRecordMap::new())
@@ -1142,14 +1152,12 @@ mod tests {
         let first = Transaction::WriteRecord(10);
         let second = Transaction::UpdateRecord(10);
         append_transaction(&sender, "test", first).await;
-        append_transaction(&sender, "test", second.clone()).await;
+        append_transaction(&sender, "test", second).await;
 
         let result = sender.run().await.unwrap();
         assert!(
-            matches!(result, SyncState::SyncedOrRemoved(ref counter, _) if counter.len() == 2 && counter[0].0.as_ref().unwrap_err().status == ErrorCode::NotFound && counter[0].1 == 1 && counter[1] == (Ok(()), 0, 0))
+            matches!(result, SyncState::SyncedOrRemoved(ref counter, _) if counter.len() == 3 && counter[0].0.as_ref().unwrap_err().status == ErrorCode::NotFound && counter[1].0.as_ref().unwrap_err().status == ErrorCode::NotFound && counter[0].1 == 1 && counter[1].1 == 1 && counter[2] == (Ok(()), 0, 0))
         );
-        assert_eq!(log_front(&sender, "test").await, vec![second]);
-        sender.run().await.unwrap();
         assert!(log_front(&sender, "test").await.is_empty());
     }
 
