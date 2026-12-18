@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Prevent replication batches with repeated record timestamps from failing with HTTP 422, [#1777](https://github.com/reductstore/reductstore/pull/1777)
+
 ## 1.21.10 - 2026-12-15
 
 ### Fixed
