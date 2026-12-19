@@ -265,12 +265,20 @@ impl FileCache {
                     file
                 };
 
+                if file_lock.mode() != &AccessMode::ReadWrite {
+                    continue;
+                }
+
                 // Publication batches defer remote visibility, not local durability.
-                // Dirty batch members must still receive bounded group commits.
-                if file_lock.mode() != &AccessMode::ReadWrite
-                    || file_lock.is_locally_synced()
-                    || (!force && file_lock.last_local_sync().elapsed() < sync_interval)
-                {
+                // Dirty batch members must still receive bounded group commits, while
+                // unbatched files flushed only locally must still be uploaded.
+                let is_batched = Self::is_batched(batches, path).await?;
+                let is_synced = if is_batched {
+                    file_lock.is_locally_synced()
+                } else {
+                    file_lock.is_synced()
+                };
+                if is_synced || (!force && file_lock.last_local_sync().elapsed() < sync_interval) {
                     continue;
                 }
 
@@ -278,7 +286,7 @@ impl FileCache {
                     path.clone(),
                     file.clone(),
                     file_lock.last_local_sync(),
-                    Self::is_batched(batches, path).await?,
+                    is_batched,
                 ));
             }
         }
@@ -2439,6 +2447,43 @@ mod tests {
 
             cache.force_sync_all().await.unwrap();
             assert!(cache.cache.write().await.unwrap().get(&file_path).is_some());
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn force_sync_uploads_locally_flushed_unbatched_file(tmp_dir: PathBuf) {
+            let file_path = tmp_dir.join("blocks.idx");
+            let backend = build_backend(|mock| {
+                expect_path(mock, &tmp_dir, 1);
+                expect_try_exists(mock, &file_path, false, 1);
+                expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
+                mock.expect_invalidate_locally_cached_files()
+                    .returning(Vec::new)
+                    .times(1);
+                expect_upload(mock, &file_path, 1);
+            });
+            let cache = build_cache(backend);
+            {
+                let mut file_ref = cache
+                    .write_or_create(&file_path, SeekFrom::Start(0))
+                    .await
+                    .unwrap();
+                file_ref.write_all(b"index").unwrap();
+                file_ref.flush_local().await.unwrap();
+            }
+
+            cache.force_sync_all().await.unwrap();
+            assert!(cache
+                .cache
+                .read()
+                .await
+                .unwrap()
+                .get(&file_path)
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+                .is_synced());
         }
 
         #[rstest]
