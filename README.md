@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <strong>🚀 60k+</strong> downloads
+  <strong>🚀 200k+</strong> downloads
   &nbsp;&nbsp;•&nbsp;&nbsp;
   <strong>🏭 100+</strong> production deployments
   &nbsp;&nbsp;•&nbsp;&nbsp;
@@ -22,9 +22,9 @@
 </p>
 
 <p align="center">
-  <strong>⭐ 350+</strong> GitHub stars
+  <strong>⭐ 500+</strong> GitHub stars
   &nbsp;&nbsp;•&nbsp;&nbsp;
-  <strong>🛠️ 4+</strong> years of active development
+  <strong>🛠️ 5+</strong> years of active development
 </p>
 
 ## Make robotics and industrial data queryable
