@@ -183,6 +183,55 @@ fn affected_block_ids(
         .collect()
 }
 
+#[cfg(test)]
+mod index_reload_tests {
+    use super::*;
+    use crate::cfg::Cfg;
+    use crate::storage::block_manager::block::Block;
+    use crate::storage::block_manager::{BlockManager, BLOCK_INDEX_FILE};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn reload_replica_index_applies_changed_index_then_is_unchanged() {
+        let path = tempdir().unwrap().keep();
+        let file_cache = FileCache::with_local_backend(path.clone()).await.unwrap();
+        let index_path = path.join(BLOCK_INDEX_FILE);
+        let index = BlockIndex::new(index_path.clone(), Arc::clone(&file_cache));
+        index.save().await.unwrap();
+        let manager = Arc::new(AsyncRwLock::new(
+            BlockManager::build(
+                path.clone(),
+                index,
+                "bucket".to_string(),
+                "entry".to_string(),
+                Arc::new(Cfg {
+                    role: InstanceRole::Replica,
+                    data_path: path.clone(),
+                    ..Default::default()
+                }),
+                Default::default(),
+                Arc::clone(&file_cache),
+            )
+            .await
+            .unwrap(),
+        ));
+
+        let mut updated_index = BlockIndex::new(index_path, Arc::clone(&file_cache));
+        updated_index.insert_or_update(Block::new(1));
+        updated_index.save().await.unwrap();
+
+        assert!(matches!(
+            BlockManager::reload_replica_index(&manager).await.unwrap(),
+            ReplicaReloadOutcome::Applied(_)
+        ));
+        assert!(manager.read().await.unwrap().index().get_block(1).is_some());
+        assert!(matches!(
+            BlockManager::reload_replica_index(&manager).await.unwrap(),
+            ReplicaReloadOutcome::Unchanged
+        ));
+    }
+}
+
 #[cfg(all(test, any()))]
 mod tests {
     // test reloading in read-only mode

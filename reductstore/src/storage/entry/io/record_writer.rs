@@ -289,7 +289,7 @@ impl WriteRecord for RecordWriter {
     }
 }
 
-#[cfg(all(test, any()))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use rstest::rstest;
@@ -470,44 +470,35 @@ mod tests {
 
         #[rstest]
         #[tokio::test]
-        async fn test_batch_completion_reports_finished_and_errored_writes(
+        async fn completion_reports_finished_and_errored_writes(
             #[future] block_manager: Arc<AsyncRwLock<BlockManager>>,
             #[future] block_ref: BlockRef,
         ) {
             let block_manager = block_manager.await;
             let block_ref = block_ref.await;
-            let file_cache = Arc::clone(block_manager.read().await.unwrap().file_cache());
-
-            let mut batch = file_cache.begin_batch().await.unwrap();
-            let (mut writer, completion) = RecordWriter::try_new_in_batch(
+            let (mut writer, completion) = RecordWriter::try_new_with_completion(
                 block_manager.clone(),
                 block_ref.clone(),
                 SMALL_RECORD_TIME,
-                batch.token(),
             )
             .await
             .unwrap();
             writer.send(Ok(Some(Bytes::from("test")))).await.unwrap();
             writer.send(Ok(None)).await.unwrap();
             assert!(completion.await.unwrap());
-            batch.sync_all().await.unwrap();
-            batch.commit().await.unwrap();
 
-            let mut batch = file_cache.begin_batch().await.unwrap();
-            let (mut writer, completion) = RecordWriter::try_new_in_batch(
+            let (mut writer, completion) = RecordWriter::try_new_with_completion(
                 block_manager.clone(),
                 block_ref,
                 BIG_RECORD_TIME,
-                batch.token(),
             )
             .await
             .unwrap();
             writer.send(Ok(None)).await.unwrap();
             assert!(!completion.await.unwrap());
-            batch.sync_all().await.unwrap();
-            batch.commit().await.unwrap();
         }
 
+        #[cfg(any())]
         #[rstest]
         #[serial]
         #[tokio::test]

@@ -842,6 +842,27 @@ mod tests {
         discard.await.unwrap().unwrap();
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn evict_removes_cached_descriptor_without_removing_file(tmp_dir: PathBuf) {
+        let cache = FileCache::with_local_backend(tmp_dir.clone())
+            .await
+            .unwrap();
+        let path = tmp_dir.join("replacement.blk");
+        {
+            let mut file = cache
+                .write_or_create(&path, SeekFrom::Start(0))
+                .await
+                .unwrap();
+            file.write_all(b"replacement").unwrap();
+        }
+
+        cache.evict(&path).await.unwrap();
+
+        assert!(path.exists());
+        assert!(cache.cache.read().await.unwrap().get(&path).is_none());
+    }
+
     #[cfg(any())]
     mod removed_batch_tests {
         use super::*;
