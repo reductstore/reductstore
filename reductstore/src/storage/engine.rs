@@ -2042,6 +2042,26 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn sync_fs_propagates_bucket_sync_error(#[future] storage: Arc<StorageEngine>) {
+        let storage = storage.await;
+        storage
+            .create_bucket("test", BucketSettings::default())
+            .await
+            .unwrap();
+        let settings_path = storage.data_path.join("test").join("bucket.settings");
+        storage
+            .file_cache
+            .discard_recursive(&settings_path)
+            .await
+            .unwrap();
+        std::fs::remove_file(&settings_path).unwrap();
+        std::fs::create_dir(&settings_path).unwrap();
+
+        assert!(storage.sync_fs().await.is_err());
+    }
+
     #[fixture]
     fn cfg() -> Cfg {
         Cfg {
