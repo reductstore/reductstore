@@ -154,11 +154,10 @@ impl BlockManager {
                     if block_crc != crc.sum64() {
                         if self.cfg.role == InstanceRole::Replica {
                             warn!(
-                                "Replica descriptor/index CRC mismatch for {}/{}/{}: accepted_publication={:?}, expected_crc={}, actual_crc={}",
+                                "Replica descriptor/index CRC mismatch for {}/{}/{}: expected_crc={}, actual_crc={}",
                                 self.bucket,
                                 self.entry,
                                 block_id,
-                                self.accepted_publication,
                                 block_crc,
                                 crc.sum64()
                             );

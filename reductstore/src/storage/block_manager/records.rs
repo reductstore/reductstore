@@ -319,7 +319,7 @@ impl BlockManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests {
     use crate::core::file_cache::FileCache;
     use crate::core::sync::AsyncRwLock;

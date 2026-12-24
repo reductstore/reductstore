@@ -26,7 +26,6 @@ pub struct File {
     is_locally_synced: bool,
     mode: AccessMode,
     ignore_write: bool, // read-only mode, write operations are ignored
-    batch_id: Option<u64>,
 }
 
 pub struct OpenOptions {
@@ -115,7 +114,6 @@ impl OpenOptions {
             is_locally_synced: true,
             mode: self.mode.clone(),
             ignore_write: self.ignore_write,
-            batch_id: None,
         })
     }
 }
@@ -131,23 +129,8 @@ impl File {
     }
 
     pub async fn sync_all(&mut self) -> std::io::Result<()> {
-        self.sync_all_authorized(None).await
-    }
-
-    pub(crate) async fn sync_all_in_batch(&mut self, batch_id: u64) -> std::io::Result<()> {
-        self.sync_all_authorized(Some(batch_id)).await
-    }
-
-    async fn sync_all_authorized(&mut self, batch_id: Option<u64>) -> std::io::Result<()> {
         if self.ignore_write {
             return Ok(());
-        }
-
-        if self.batch_id.is_some() && self.batch_id != batch_id {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Cannot sync a file owned by an active batch",
-            ));
         }
 
         if self.is_synced() {
@@ -163,10 +146,6 @@ impl File {
         self.is_synced = true;
         self.is_locally_synced = true;
         Ok(())
-    }
-
-    pub(crate) fn set_batch_owner(&mut self, batch_id: Option<u64>) {
-        self.batch_id = batch_id;
     }
 
     /// Flush data to local filesystem without triggering remote upload.

@@ -15,7 +15,7 @@ use prost::Message;
 use reduct_base::error::ReductError;
 use reduct_base::internal_server_error;
 
-use crate::core::file_cache::{BatchToken, FileCache};
+use crate::core::file_cache::FileCache;
 use crate::storage::proto::Record;
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use std::sync::Arc;
@@ -113,10 +113,6 @@ pub(in crate::storage) trait Wal {
     /// * `Ok(())` if the entry was successfully appended
     async fn append(&mut self, block_id: u64, entry: WalEntry) -> Result<(), ReductError>;
 
-    fn set_batch_token(&mut self, token: BatchToken);
-
-    fn clear_batch_token(&mut self);
-
     /// Read all WAL entries for a block
     ///
     /// # Arguments
@@ -139,7 +135,6 @@ struct WalImpl {
     root_path: PathBuf,
     file_positions: HashMap<u64, u64>,
     known_blocks: BTreeSet<u64>,
-    batch_token: Option<BatchToken>,
     file_cache: Arc<FileCache>,
 }
 
@@ -152,7 +147,6 @@ impl WalImpl {
             root_path: path_buf,
             file_positions: HashMap::new(), // we need to keep track of the file positions for each block because of file cache
             known_blocks: BTreeSet::new(),
-            batch_token: None,
             file_cache,
         };
 
@@ -202,14 +196,6 @@ const STOP_MARKER: u8 = 255;
 
 #[async_trait]
 impl Wal for WalImpl {
-    fn set_batch_token(&mut self, token: BatchToken) {
-        self.batch_token = Some(token);
-    }
-
-    fn clear_batch_token(&mut self) {
-        self.batch_token = None;
-    }
-
     async fn append(&mut self, block_id: u64, entry: WalEntry) -> Result<(), ReductError> {
         let path = self.block_wal_path(block_id);
         let mut file = if !self.file_cache.try_exists(&path).await? {
@@ -346,21 +332,11 @@ impl WalImpl {
         path: &PathBuf,
         pos: SeekFrom,
     ) -> Result<crate::core::file_cache::FileGuard, ReductError> {
-        match &self.batch_token {
-            Some(token) => {
-                self.file_cache
-                    .write_or_create_in_batch(token, path, pos)
-                    .await
-            }
-            None => self.file_cache.write_or_create(path, pos).await,
-        }
+        self.file_cache.write_or_create(path, pos).await
     }
 
     async fn remove_file(&self, path: &PathBuf) -> Result<(), ReductError> {
-        match &self.batch_token {
-            Some(token) => self.file_cache.remove_in_batch(token, path).await,
-            None => self.file_cache.remove(path).await,
-        }
+        self.file_cache.remove(path).await
     }
 }
 

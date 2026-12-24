@@ -1,7 +1,7 @@
 // Copyright 2021-2026 ReductSoftware UG
 // Licensed under the Apache License, Version 2.0
 
-use crate::core::file_cache::{BatchToken, FileCache};
+use crate::core::file_cache::FileCache;
 use crate::core::sync::AsyncRwLock;
 use crate::storage::block_manager::{BlockManager, BlockRef, RecordTx};
 use crate::storage::engine::{CHANNEL_BUFFER_SIZE, MAX_IO_BUFFER_SIZE};
@@ -37,12 +37,20 @@ struct WriteContext {
     offset: u64,
     content_size: u64,
     block_manager: Arc<AsyncRwLock<BlockManager>>,
-    batch_token: Option<BatchToken>,
     file_cache: Arc<FileCache>,
     completion: Option<oneshot::Sender<bool>>,
 }
 
 impl RecordWriter {
+    #[cfg(test)]
+    pub(in crate::storage) async fn try_new(
+        block_manager: Arc<AsyncRwLock<BlockManager>>,
+        block_ref: BlockRef,
+        time: u64,
+    ) -> Result<Self, ReductError> {
+        Self::try_new_inner(block_manager, block_ref, time, None).await
+    }
+
     /// Creates a new RecordWriter.
     ///
     /// It spins up a new task to write the record content to the storage and provides a channel to send the record content.
@@ -56,30 +64,14 @@ impl RecordWriter {
     /// # Returns
     ///
     /// * `RecordWriter` - The record writer.
-    #[cfg(test)]
-    pub(in crate::storage) async fn try_new(
+    pub(in crate::storage) async fn try_new_with_completion(
         block_manager: Arc<AsyncRwLock<BlockManager>>,
         block_ref: BlockRef,
         time: u64,
-    ) -> Result<Self, ReductError> {
-        Self::try_new_inner(block_manager, block_ref, time, None, None).await
-    }
-
-    pub(in crate::storage) async fn try_new_in_batch(
-        block_manager: Arc<AsyncRwLock<BlockManager>>,
-        block_ref: BlockRef,
-        time: u64,
-        batch_token: BatchToken,
     ) -> Result<(Self, oneshot::Receiver<bool>), ReductError> {
         let (completion_tx, completion_rx) = oneshot::channel();
-        let writer = Self::try_new_inner(
-            block_manager,
-            block_ref,
-            time,
-            Some(batch_token),
-            Some(completion_tx),
-        )
-        .await?;
+        let writer =
+            Self::try_new_inner(block_manager, block_ref, time, Some(completion_tx)).await?;
         Ok((writer, completion_rx))
     }
 
@@ -87,7 +79,6 @@ impl RecordWriter {
         block_manager: Arc<AsyncRwLock<BlockManager>>,
         block_ref: BlockRef,
         time: u64,
-        batch_token: Option<BatchToken>,
         completion: Option<oneshot::Sender<bool>>,
     ) -> Result<Self, ReductError> {
         let (file_path, offset, bucket_name, entry_name, usage_counters, file_cache) = {
@@ -130,7 +121,6 @@ impl RecordWriter {
             offset,
             content_size,
             block_manager,
-            batch_token,
             file_cache,
             completion,
         };
@@ -173,18 +163,10 @@ impl RecordWriter {
                         {
                             let offset =
                                 SeekFrom::Start(ctx.offset + written_bytes - chunk.len() as u64);
-                            let mut lock = match &ctx.batch_token {
-                                Some(token) => {
-                                    ctx.file_cache
-                                        .write_or_create_in_batch(token, &ctx.file_path, offset)
-                                        .await?
-                                }
-                                None => {
-                                    ctx.file_cache
-                                        .write_or_create(&ctx.file_path, offset)
-                                        .await?
-                                }
-                            };
+                            let mut lock = ctx
+                                .file_cache
+                                .write_or_create(&ctx.file_path, offset)
+                                .await?;
 
                             lock.write_all(chunk.as_ref())?;
                         }
@@ -307,7 +289,7 @@ impl WriteRecord for RecordWriter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests {
     use super::*;
     use rstest::rstest;

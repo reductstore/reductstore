@@ -659,19 +659,36 @@ impl StorageEngine {
             }));
         }
 
+        let mut first_error = None;
         for handler in handlers {
-            match handler.await.unwrap() {
-                Ok(_) => {}
-                Err(e) => {
+            match handler.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
                     let action = match mode {
                         BucketMaintenanceMode::Compact => "compact",
                         BucketMaintenanceMode::SyncFs => "sync",
                     };
                     error!("Failed to {} bucket: {}", action, e);
+                    if mode == BucketMaintenanceMode::SyncFs && first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+                Err(e) => {
+                    error!("Bucket maintenance task did not join cleanly: {}", e);
+                    if mode == BucketMaintenanceMode::SyncFs && first_error.is_none() {
+                        first_error = Some(internal_server_error!(
+                            "Bucket sync task did not join cleanly: {}",
+                            e
+                        ));
+                    }
                 }
             }
         }
-        Ok(())
+        if let Some(err) = first_error {
+            Err(err)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn data_path(&self) -> &PathBuf {
