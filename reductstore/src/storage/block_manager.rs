@@ -21,7 +21,7 @@ pub(in crate::storage) use read_only::ReplicaReloadOutcome;
 
 use crate::backend::BackendType;
 use crate::cfg::{Cfg, InstanceRole};
-use crate::core::file_cache::{BatchToken, FileCache};
+use crate::core::file_cache::FileCache;
 use crate::core::sync::AsyncRwLock;
 use crate::storage::block_manager::block::Block;
 use crate::storage::block_manager::block_cache::BlockCache;
@@ -29,7 +29,6 @@ use crate::storage::block_manager::compress::CompressionAlgorithm;
 use crate::storage::block_manager::decompress_cache::{DecompressCache, DecompressedFileType};
 use crate::storage::block_manager::wal::{create_wal, Wal, WalEntry};
 use crate::storage::entry::io::record_reader::read_in_chunks;
-use crate::storage::entry::publication::PublicationId;
 use crate::storage::proto::{record, ts_to_us, us_to_ts, Block as BlockProto, Record};
 use crate::storage::usage::UsageCounters;
 use block_index::BlockIndex;
@@ -65,24 +64,7 @@ pub(in crate::storage) struct BlockManager {
     wal: Box<dyn Wal + Sync + Send>,
     cfg: Arc<Cfg>,
     usage_counters: Arc<UsageCounters>,
-    accepted_publication: ReplicaPublication,
-    mutation_batch: Option<BatchToken>,
     file_cache: Arc<FileCache>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::storage) enum ReplicaPublication {
-    Legacy,
-    Published(PublicationId),
-}
-
-impl ReplicaPublication {
-    pub(in crate::storage) fn id(&self) -> Option<&PublicationId> {
-        match self {
-            Self::Legacy => None,
-            Self::Published(id) => Some(id),
-        }
-    }
 }
 
 pub const DESCRIPTOR_FILE_EXT: &str = ".meta";
@@ -140,28 +122,8 @@ impl BlockManager {
             wal: create_wal(path.clone(), Arc::clone(&file_cache)).await?,
             cfg,
             usage_counters,
-            accepted_publication: ReplicaPublication::Legacy,
-            mutation_batch: None,
             file_cache,
         })
-    }
-
-    pub(in crate::storage) fn set_mutation_batch(&mut self, token: BatchToken) {
-        self.block_index.set_batch_token(token.clone());
-        self.wal.set_batch_token(token.clone());
-        self.mutation_batch = Some(token);
-    }
-
-    pub(in crate::storage) fn clear_mutation_batch(&mut self) {
-        self.block_index.clear_batch_token();
-        self.wal.clear_batch_token();
-        self.mutation_batch = None;
-    }
-
-    pub(in crate::storage) fn clear_mutation_batch_if(&mut self, token: &BatchToken) {
-        if self.mutation_batch.as_ref() == Some(token) {
-            self.clear_mutation_batch();
-        }
     }
 
     /// Returns `true` if any block in this entry has a pending WAL to flush.
@@ -179,28 +141,15 @@ impl BlockManager {
         path: &PathBuf,
         pos: SeekFrom,
     ) -> Result<crate::core::file_cache::FileGuard, ReductError> {
-        match &self.mutation_batch {
-            Some(token) => {
-                self.file_cache
-                    .write_or_create_in_batch(token, path, pos)
-                    .await
-            }
-            None => self.file_cache.write_or_create(path, pos).await,
-        }
+        self.file_cache.write_or_create(path, pos).await
     }
 
     pub(super) async fn evict_mutation(&self, path: &PathBuf) -> Result<(), ReductError> {
-        match &self.mutation_batch {
-            Some(token) => self.file_cache.evict_in_batch(token, path).await,
-            None => self.file_cache.discard_recursive(path).await,
-        }
+        self.file_cache.evict(path).await
     }
 
     pub(super) async fn remove_mutation(&self, path: &PathBuf) -> Result<(), ReductError> {
-        match &self.mutation_batch {
-            Some(token) => self.file_cache.remove_in_batch(token, path).await,
-            None => self.file_cache.remove(path).await,
-        }
+        self.file_cache.remove(path).await
     }
 }
 

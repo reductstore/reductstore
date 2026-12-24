@@ -129,11 +129,6 @@ impl EntryBuilder {
             path,
             cfg,
             io_limiter,
-            publication: Arc::new(
-                super::publication_coordinator::PublicationCoordinator::new_with_cache(Arc::clone(
-                    &file_cache,
-                )),
-            ),
             file_cache,
         })
     }

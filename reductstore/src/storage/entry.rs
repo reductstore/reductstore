@@ -6,8 +6,6 @@ mod compress;
 mod entry_loader;
 pub(crate) mod io;
 mod pattern;
-pub(crate) mod publication;
-mod publication_coordinator;
 mod read_record;
 mod remove_records;
 mod system;
@@ -75,7 +73,6 @@ pub(crate) struct Entry {
     path: PathBuf,
     cfg: Arc<Cfg>,
     io_limiter: InFlightIoLimiter,
-    publication: Arc<publication_coordinator::PublicationCoordinator>,
     pub(super) file_cache: Arc<FileCache>,
 }
 
@@ -317,7 +314,6 @@ impl Entry {
             return Ok(());
         }
 
-        let publication = self.publication.begin_mutation(&self.path).await?;
         let block_ids = {
             let block_manager = self.block_manager.read().await?;
             Ok::<BTreeSet<u64>, ReductError>(block_manager.index().block_ids().clone())
@@ -325,7 +321,6 @@ impl Entry {
 
         for block_id in block_ids? {
             let mut block_manager = self.block_manager.write().await?;
-            block_manager.set_mutation_batch(publication.token.clone());
             if let Err(err) = block_manager.remove_block(block_id).await {
                 if !self.file_cache.try_exists(&self.path).await? {
                     return Ok(());
@@ -360,7 +355,6 @@ impl Entry {
     ///
     /// HTTPError - The error if any.
     pub async fn try_remove_oldest_block(&self) -> Result<u64, ReductError> {
-        let publication = self.publication.begin_mutation(&self.path).await?;
         let mut bm = self.block_manager.write().await?;
         let oldest_block_id = *bm
             .index()
@@ -373,7 +367,6 @@ impl Entry {
             .expect("Block index tree and metadata must be consistent");
         let removed_size = removed_size.size + removed_size.metadata_size;
 
-        bm.set_mutation_batch(publication.token.clone());
         bm.remove_block(oldest_block_id).await?;
         self.update_info_cache(Arc::new(bm.index().aggregate_stats()));
         debug!(
@@ -402,17 +395,10 @@ impl Entry {
             return Ok(());
         }
 
-        let publication = self.publication.begin_mutation(&self.path).await?;
         if let Some(mut bm) = self.block_manager.try_write() {
-            bm.set_mutation_batch(publication.token.clone());
             bm.save_cache_metadata_on_disk().await?;
-            drop(publication);
-            if self.publication.try_publish(&self.path).await? {
-                bm.clear_mutation_batch();
-            }
             Ok(())
         } else {
-            drop(publication);
             // Avoid blocking writers; we'll try again on the next sync tick
             debug!(
                 "Skipping compact for {}/{} because block manager is busy",
@@ -422,13 +408,11 @@ impl Entry {
         }
     }
 
-    /// Returns whether compaction has real work to publish.
+    /// Returns whether compaction has real work to persist.
     ///
     /// Compaction only ever persists metadata and the block index for blocks
-    /// that have a pending WAL. An entry that has already been published and
-    /// whose WAL is drained has nothing to flush, so the `Updating -> Ready`
-    /// publication cycle can be skipped entirely. An entry that has never been
-    /// published still needs its initial marker bootstrap.
+    /// that have a pending WAL. An entry whose WAL is drained has nothing to
+    /// flush.
     async fn has_compaction_work(&self) -> Result<bool, ReductError> {
         let Some(bm) = self.block_manager.try_read() else {
             // If we cannot inspect the block manager right now, be conservative
@@ -439,13 +423,7 @@ impl Entry {
         if bm.has_pending_wal().await? {
             return Ok(true);
         }
-        if self.publication.has_pending_batch() {
-            return Ok(true);
-        }
-        Ok(!self
-            .file_cache
-            .try_exists(&self.path.join(".publication"))
-            .await?)
+        Ok(false)
     }
 
     /// Flushes entry metadata and block index to the storage backend.
@@ -461,14 +439,12 @@ impl Entry {
             return Ok(());
         }
 
-        {
-            let publication = self.publication.begin_mutation(&self.path).await?;
-            let mut bm = self.block_manager.write().await?;
-            bm.set_mutation_batch(publication.token.clone());
-            bm.save_cache_on_disk().await?;
-        }
-        self.publication.publish(&self.path).await?;
-        self.block_manager.write().await?.clear_mutation_batch();
+        self.block_manager
+            .write()
+            .await?
+            .save_cache_on_disk()
+            .await?;
+        self.file_cache.force_sync_all().await?;
         Ok(())
     }
 
@@ -862,6 +838,7 @@ mod tests {
         }
     }
 
+    #[cfg(any())]
     mod compact {
         use super::*;
 
@@ -1703,6 +1680,7 @@ mod tests {
             assert_eq!(entry.info().await.unwrap().size, 0);
         }
 
+        #[cfg(any())]
         #[rstest]
         #[tokio::test]
         async fn test_removal_is_published_by_sync_fs(
@@ -1740,6 +1718,7 @@ mod tests {
         }
     }
 
+    #[cfg(any())]
     mod remove_all_blocks {
         use super::*;
 

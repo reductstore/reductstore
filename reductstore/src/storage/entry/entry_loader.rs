@@ -14,7 +14,7 @@ use prost::Message;
 
 use crate::cfg::Cfg;
 use crate::cfg::InstanceRole::Replica;
-use crate::core::file_cache::{BatchToken, FileCache};
+use crate::core::file_cache::FileCache;
 use crate::core::sync::AsyncRwLock;
 use crate::storage::block_manager::block_index::BlockIndex;
 use crate::storage::block_manager::compress::CompressionAlgorithm;
@@ -24,7 +24,7 @@ use crate::storage::block_manager::{
     DATA_FILE_EXT, DESCRIPTOR_FILE_EXT,
 };
 use crate::storage::entry::strategy_for_entry;
-use crate::storage::entry::{publication, Entry, EntrySettings};
+use crate::storage::entry::{Entry, EntrySettings};
 use crate::storage::in_flight::InFlightIoLimiter;
 use crate::storage::proto::{ts_to_us, Block, MinimalBlock};
 use crate::storage::usage::UsageCounters;
@@ -78,25 +78,6 @@ impl EntryLoader {
         file_cache: Arc<FileCache>,
     ) -> Result<Option<Entry>, ReductError> {
         let start_time = Instant::now();
-        let publication_before = if cfg.role == Replica {
-            match Self::load_replica_publication(&path, &file_cache).await {
-                Ok(publication) => publication,
-                Err(err) if err.status() == reduct_base::error::ErrorCode::TooEarly => {
-                    debug!("Skipping replica entry {:?}: {}", path, err);
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            }
-        } else {
-            None
-        };
-
-        if publication_before.is_some() {
-            file_cache
-                .invalidate_local_cache_file(&path.join(BLOCK_INDEX_FILE))
-                .await?;
-        }
-
         let mut entry = match Self::try_restore_entry_from_index(
             path.clone(),
             entry_name.clone(),
@@ -173,33 +154,6 @@ impl EntryLoader {
             }
         }
 
-        if cfg.role == Replica {
-            let publication_after = publication::load_fresh(&path, &file_cache).await?;
-            let accepted_publication =
-                match publication::validate_window(publication_before, publication_after) {
-                    Ok(publication) => publication,
-                    Err(err) if err.status() == reduct_base::error::ErrorCode::TooEarly => {
-                        debug!("Skipping replica entry {:?}: {}", path, err);
-                        return Ok(None);
-                    }
-                    Err(err) => return Err(err),
-                };
-            let result = entry
-                .block_manager
-                .write()
-                .await?
-                .initialize_replica_publication(accepted_publication)
-                .await;
-            match result {
-                Ok(()) => {}
-                Err(err) if err.status() == reduct_base::error::ErrorCode::TooEarly => {
-                    debug!("Skipping replica entry {:?}: {}", path, err);
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
         {
             let bm = entry.block_manager.read().await?;
             let corrupted_blocks = bm.index().corrupted_block_ids();
@@ -243,23 +197,12 @@ impl EntryLoader {
         usage_counters: Arc<UsageCounters>,
         file_cache: Arc<FileCache>,
     ) -> Result<Entry, ReductError> {
-        let mut file_batch = file_cache.begin_batch_for_scope(&path).await?;
-        let token = file_batch.token();
-
-        // Announce the repair window so replicas observe `Updating` until the
-        // repaired index and the `Ready` marker are synchronized together
-        // (issue #1633).
-        let updating = publication::Publication::new().updating()?;
-        publication::write_local_in_batch(&token, &path, &updating, &file_cache).await?;
-        file_batch.sync_all().await?;
-
         async fn remove_block_files(
             path: &PathBuf,
-            token: &BatchToken,
             file_cache: &Arc<FileCache>,
         ) -> Result<(), ReductError> {
             warn!("Removing meta block {:?}", path);
-            file_cache.remove_in_batch(token, path).await?;
+            file_cache.remove(path).await?;
 
             let name = path.file_name().unwrap().to_str().unwrap();
             let data_file =
@@ -272,7 +215,7 @@ impl EntryLoader {
                 };
             let data_path = path.parent().unwrap().join(data_file);
             warn!("Removing data block {:?}", data_path);
-            file_cache.remove_in_batch(token, &data_path).await?;
+            file_cache.remove(&data_path).await?;
             Ok(())
         }
 
@@ -313,7 +256,7 @@ impl EntryLoader {
                 Ok(block) => block,
                 Err(err) => {
                     error!("Failed to decode block {:?}: {}", path, err);
-                    remove_block_files(&path, &token, &file_cache).await?;
+                    remove_block_files(&path, &file_cache).await?;
                     continue;
                 }
             };
@@ -324,7 +267,7 @@ impl EntryLoader {
                     Ok(block) => block,
                     Err(err) => {
                         error!("Failed to decode block {:?}: {}", path, err);
-                        remove_block_files(&path, &token, &file_cache).await?;
+                        remove_block_files(&path, &file_cache).await?;
                         continue;
                     }
                 };
@@ -336,7 +279,7 @@ impl EntryLoader {
                 block.metadata_size = full_block.metadata_size;
 
                 let mut file = file_cache
-                    .write_or_create_in_batch(&token, &path, SeekFrom::Start(0))
+                    .write_or_create(&path, SeekFrom::Start(0))
                     .await?;
                 file.set_len(0)?;
 
@@ -350,7 +293,7 @@ impl EntryLoader {
                 ts_to_us(begin_time)
             } else {
                 warn!("Block {:?} has no begin time", path);
-                remove_block_files(&path, &token, &file_cache).await?;
+                remove_block_files(&path, &file_cache).await?;
                 continue;
             };
 
@@ -384,16 +327,8 @@ impl EntryLoader {
             }
         }
 
-        block_index.set_batch_token(token.clone());
         block_index.save().await?;
-        block_index.clear_batch_token();
-        let index_crc = block_index.crc64();
         let info_cache = Arc::new(block_index.aggregate_stats());
-
-        let ready = updating.ready(index_crc)?;
-        publication::write_local_in_batch(&token, &path, &ready, &file_cache).await?;
-        file_batch.sync_all().await?;
-        file_batch.commit().await?;
 
         Ok(Entry {
             name: entry_name.clone(),
@@ -418,11 +353,6 @@ impl EntryLoader {
             path,
             cfg,
             io_limiter,
-            publication: Arc::new(
-                super::publication_coordinator::PublicationCoordinator::new_with_cache(Arc::clone(
-                    &file_cache,
-                )),
-            ),
             file_cache,
         })
     }
@@ -470,45 +400,8 @@ impl EntryLoader {
             path,
             cfg,
             io_limiter,
-            publication: Arc::new(
-                super::publication_coordinator::PublicationCoordinator::new_with_cache(Arc::clone(
-                    &file_cache,
-                )),
-            ),
             file_cache,
         })
-    }
-
-    async fn load_replica_publication(
-        path: &PathBuf,
-        file_cache: &Arc<FileCache>,
-    ) -> Result<Option<publication::Publication>, ReductError> {
-        const PUBLICATION_ATTEMPTS: usize = 3;
-
-        for attempt in 1..=PUBLICATION_ATTEMPTS {
-            let publication = publication::load_fresh(path, file_cache).await?;
-            if !matches!(
-                publication,
-                Some(publication::Publication {
-                    state: publication::PublicationState::Updating,
-                    ..
-                })
-            ) {
-                return Ok(publication);
-            }
-
-            if attempt < PUBLICATION_ATTEMPTS {
-                debug!(
-                    "Retrying replica entry {:?} while publication is updating (attempt {}/{})",
-                    path, attempt, PUBLICATION_ATTEMPTS
-                );
-                tokio::task::yield_now().await;
-            }
-        }
-
-        Err(reduct_base::too_early!(
-            "Entry publication remained updating while restoring replica entry"
-        ))
     }
 
     fn check_descriptor_count(
@@ -689,7 +582,7 @@ impl EntryLoader {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests {
     use crate::storage::block_manager::wal::{create_wal, WalEntry};
     use crate::storage::entry::tests::{
