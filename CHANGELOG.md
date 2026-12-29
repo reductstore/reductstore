@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Internal
 
+- Remove coordinated mutation publication and file-cache transaction batches, [PR-1780](https://github.com/reductstore/reductstore/pull/1780)
 - Replace the global file cache singleton with a cache injected through storage components, [PR-1661](https://github.com/reductstore/reductstore/pull/1661)
 - Verify rebuilt block indexes remain synchronized and restore cleanly after restart, [PR-1649](https://github.com/reductstore/reductstore/pull/1649) by @shubhambhar007
 - Publish completed mutation bursts after a short idle period to restore update-after-write throughput, [PR-1647](https://github.com/reductstore/reductstore/pull/1647)

@@ -659,19 +659,36 @@ impl StorageEngine {
             }));
         }
 
+        let mut first_error = None;
         for handler in handlers {
-            match handler.await.unwrap() {
-                Ok(_) => {}
-                Err(e) => {
+            match handler.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
                     let action = match mode {
                         BucketMaintenanceMode::Compact => "compact",
                         BucketMaintenanceMode::SyncFs => "sync",
                     };
                     error!("Failed to {} bucket: {}", action, e);
+                    if mode == BucketMaintenanceMode::SyncFs && first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+                Err(e) => {
+                    error!("Bucket maintenance task did not join cleanly: {}", e);
+                    if mode == BucketMaintenanceMode::SyncFs && first_error.is_none() {
+                        first_error = Some(internal_server_error!(
+                            "Bucket sync task did not join cleanly: {}",
+                            e
+                        ));
+                    }
                 }
             }
         }
-        Ok(())
+        if let Some(err) = first_error {
+            Err(err)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn data_path(&self) -> &PathBuf {
@@ -2023,6 +2040,26 @@ mod tests {
             err,
             ReductError::conflict("Can't remove provisioned bucket 'test'")
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn sync_fs_propagates_bucket_sync_error(#[future] storage: Arc<StorageEngine>) {
+        let storage = storage.await;
+        storage
+            .create_bucket("test", BucketSettings::default())
+            .await
+            .unwrap();
+        let settings_path = storage.data_path.join("test").join("bucket.settings");
+        storage
+            .file_cache
+            .discard_recursive(&settings_path)
+            .await
+            .unwrap();
+        std::fs::remove_file(&settings_path).unwrap();
+        std::fs::create_dir(&settings_path).unwrap();
+
+        assert!(storage.sync_fs().await.is_err());
     }
 
     #[fixture]

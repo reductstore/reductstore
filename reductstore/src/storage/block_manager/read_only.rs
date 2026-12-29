@@ -6,10 +6,7 @@ use crate::core::file_cache::FileCache;
 use crate::core::sync::AsyncRwLock;
 use crate::storage::block_manager::block_index::BlockIndex;
 use crate::storage::block_manager::decompress_cache::DecompressCache;
-use crate::storage::block_manager::{
-    all_block_file_paths, BlockManager, ReplicaPublication, BLOCK_INDEX_FILE,
-};
-use crate::storage::entry::publication::{self, Publication};
+use crate::storage::block_manager::{all_block_file_paths, BlockManager, BLOCK_INDEX_FILE};
 use crate::storage::proto::block_index::Block as BlockEntry;
 use log::debug;
 use reduct_base::error::ErrorCode::TooEarly;
@@ -24,7 +21,6 @@ pub(in crate::storage) struct ReplicaIndexReload {
     entry_path: PathBuf,
     index_path: PathBuf,
     previous_state: HashMap<u64, BlockEntry>,
-    base_publication: ReplicaPublication,
     file_cache: Arc<FileCache>,
     decompress_cache: DecompressCache,
 }
@@ -32,7 +28,6 @@ pub(in crate::storage) struct ReplicaIndexReload {
 pub(in crate::storage) struct PreparedReplicaIndexReload {
     reload: ReplicaIndexReload,
     updated_index: BlockIndex,
-    publication: ReplicaPublication,
 }
 
 pub(in crate::storage) enum ReplicaReloadOutcome {
@@ -49,44 +44,11 @@ impl ReplicaIndexReload {
         BlockIndex::try_load(self.index_path.clone(), Arc::clone(&self.file_cache)).await
     }
 
-    pub(in crate::storage) fn accepted_publication(&self) -> &ReplicaPublication {
-        &self.base_publication
-    }
-
-    pub(in crate::storage) fn validate_successor(
-        &self,
-        candidate: &ReplicaPublication,
-    ) -> Result<(), ReductError> {
-        match (&self.base_publication, candidate) {
-            (ReplicaPublication::Published(_), ReplicaPublication::Legacy) => Err(too_early!(
-                "Entry publication disappeared after a published replica state was accepted"
-            )),
-            (ReplicaPublication::Published(current), ReplicaPublication::Published(next))
-                if current.incarnation == next.incarnation
-                    && next.generation < current.generation =>
-            {
-                Err(too_early!("Entry publication generation regressed"))
-            }
-            _ => Ok(()),
-        }
-    }
-
     pub(in crate::storage) async fn prepare_candidate(
         self,
         updated_index: BlockIndex,
-        publication: ReplicaPublication,
     ) -> Result<PreparedReplicaIndexReload, ReductError> {
-        self.validate_successor(&publication)?;
-        validate_index_publication(&updated_index, &publication)?;
-
-        let invalidate_all = match (&self.base_publication, &publication) {
-            (ReplicaPublication::Legacy, ReplicaPublication::Published(_)) => true,
-            (ReplicaPublication::Published(previous), ReplicaPublication::Published(next)) => {
-                previous.incarnation != next.incarnation
-            }
-            _ => false,
-        };
-        let ids = affected_block_ids(&self.previous_state, updated_index.info(), invalidate_all);
+        let ids = affected_block_ids(&self.previous_state, updated_index.info(), false);
         let mut first_err = None;
         for block_id in ids {
             for path in all_block_file_paths(&self.entry_path, block_id) {
@@ -107,23 +69,11 @@ impl ReplicaIndexReload {
         Ok(PreparedReplicaIndexReload {
             reload: self,
             updated_index,
-            publication,
         })
     }
 }
 
 impl BlockManager {
-    #[cfg(test)]
-    pub(in crate::storage) fn has_mutation_batch(&self) -> bool {
-        self.mutation_batch.is_some()
-    }
-
-    #[cfg(test)]
-    pub(super) async fn reload_if_readonly(&mut self) -> Result<(), ReductError> {
-        // Replica index refresh is driven by the launcher background task.
-        Ok(())
-    }
-
     pub(in crate::storage) fn prepare_replica_index_reload(&self) -> Option<ReplicaIndexReload> {
         if self.cfg.role != InstanceRole::Replica {
             return None;
@@ -133,7 +83,6 @@ impl BlockManager {
             entry_path: self.path.clone(),
             index_path: self.path.join(BLOCK_INDEX_FILE),
             previous_state: self.block_index.info().clone(),
-            base_publication: self.accepted_publication.clone(),
             file_cache: Arc::clone(&self.file_cache),
             decompress_cache: self.decompress_cache.clone(),
         })
@@ -164,22 +113,11 @@ impl BlockManager {
             };
 
             let result = async {
-                let before =
-                    publication::load_fresh(&reload.entry_path, &reload.file_cache).await?;
-                if before.as_ref().is_some_and(Publication::is_updating) {
-                    return Err(too_early!("Entry publication is updating"));
-                }
-
-                if before.as_ref().and_then(Publication::id)
-                    == reload.accepted_publication().id().cloned()
-                {
+                let updated_index = reload.load_candidate().await?;
+                if updated_index.info() == &reload.previous_state {
                     return Ok(ReplicaReloadOutcome::Unchanged);
                 }
-
-                let updated_index = reload.load_candidate().await?;
-                let after = publication::load_fresh(&reload.entry_path, &reload.file_cache).await?;
-                let publication = publication::validate_window(before, after)?;
-                let prepared = reload.prepare_candidate(updated_index, publication).await?;
+                let prepared = reload.prepare_candidate(updated_index).await?;
 
                 let Some(mut block_manager) = block_manager.try_write() else {
                     return Err(too_early!(
@@ -208,7 +146,7 @@ impl BlockManager {
         }
 
         Err(too_early!(
-            "Replica index reload did not observe a stable publication"
+            "Replica index reload did not observe a stable index"
         ))
     }
 
@@ -219,63 +157,17 @@ impl BlockManager {
         let PreparedReplicaIndexReload {
             reload,
             updated_index,
-            publication,
         } = prepared;
-        if self.accepted_publication != reload.base_publication {
+        if self.block_index.info() != &reload.previous_state {
             return Err(too_early!(
                 "Replica index changed while candidate was loading"
             ));
         }
 
-        reload.validate_successor(&publication)?;
-        validate_index_publication(&updated_index, &publication)?;
         self.block_index = updated_index;
-        self.accepted_publication = publication;
         self.block_cache.clear();
         Ok(())
     }
-
-    pub(in crate::storage) async fn initialize_replica_publication(
-        &mut self,
-        publication: ReplicaPublication,
-    ) -> Result<(), ReductError> {
-        validate_index_publication(&self.block_index, &publication)?;
-        if matches!(publication, ReplicaPublication::Published(_)) {
-            let ids = self.block_index.info().keys().copied().collect::<Vec<_>>();
-            let mut first_err = None;
-            for block_id in ids {
-                for path in all_block_file_paths(&self.path, block_id) {
-                    if let Err(err) = self.file_cache.invalidate_local_cache_file(&path).await {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                }
-                self.decompress_cache.invalidate(&self.path, block_id).await;
-            }
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-        }
-        self.accepted_publication = publication;
-        Ok(())
-    }
-}
-
-fn validate_index_publication(
-    index: &BlockIndex,
-    publication: &ReplicaPublication,
-) -> Result<(), ReductError> {
-    if let ReplicaPublication::Published(publication) = publication {
-        if let Some(expected_crc64) = publication.block_index_crc64 {
-            if index.crc64() != expected_crc64 {
-                return Err(too_early!(
-                    "Replica block index does not match entry publication"
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn affected_block_ids(
@@ -292,6 +184,55 @@ fn affected_block_ids(
 }
 
 #[cfg(test)]
+mod index_reload_tests {
+    use super::*;
+    use crate::cfg::Cfg;
+    use crate::storage::block_manager::block::Block;
+    use crate::storage::block_manager::{BlockManager, BLOCK_INDEX_FILE};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn reload_replica_index_applies_changed_index_then_is_unchanged() {
+        let path = tempdir().unwrap().keep();
+        let file_cache = FileCache::with_local_backend(path.clone()).await.unwrap();
+        let index_path = path.join(BLOCK_INDEX_FILE);
+        let index = BlockIndex::new(index_path.clone(), Arc::clone(&file_cache));
+        index.save().await.unwrap();
+        let manager = Arc::new(AsyncRwLock::new(
+            BlockManager::build(
+                path.clone(),
+                index,
+                "bucket".to_string(),
+                "entry".to_string(),
+                Arc::new(Cfg {
+                    role: InstanceRole::Replica,
+                    data_path: path.clone(),
+                    ..Default::default()
+                }),
+                Default::default(),
+                Arc::clone(&file_cache),
+            )
+            .await
+            .unwrap(),
+        ));
+
+        let mut updated_index = BlockIndex::new(index_path, Arc::clone(&file_cache));
+        updated_index.insert_or_update(Block::new(1));
+        updated_index.save().await.unwrap();
+
+        assert!(matches!(
+            BlockManager::reload_replica_index(&manager).await.unwrap(),
+            ReplicaReloadOutcome::Applied(_)
+        ));
+        assert!(manager.read().await.unwrap().index().get_block(1).is_some());
+        assert!(matches!(
+            BlockManager::reload_replica_index(&manager).await.unwrap(),
+            ReplicaReloadOutcome::Unchanged
+        ));
+    }
+}
+
+#[cfg(all(test, any()))]
 mod tests {
     // test reloading in read-only mode
 

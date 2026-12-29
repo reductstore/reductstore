@@ -1,9 +1,7 @@
 // Copyright 2021-2026 ReductSoftware UG
 // Licensed under the Apache License, Version 2.0
 
-use crate::core::sync::AsyncRwLock;
-use crate::storage::block_manager::{BlockManager, BlockRef};
-use crate::storage::entry::publication_coordinator::{MutationAdmission, PublicationCoordinator};
+use crate::storage::block_manager::BlockRef;
 use crate::storage::entry::{Entry, RecordType, RecordWriter};
 use crate::storage::proto::{record, us_to_ts, Record};
 use async_trait::async_trait;
@@ -11,7 +9,6 @@ use log::debug;
 use reduct_base::error::ReductError;
 use reduct_base::io::{WriteChunk, WriteRecord};
 use reduct_base::{conflict, Labels};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::sync::OwnedSemaphorePermit;
@@ -19,10 +16,6 @@ use tokio::sync::OwnedSemaphorePermit;
 struct InFlightWriteRecord {
     inner: Box<dyn WriteRecord + Sync + Send>,
     _permit: Option<OwnedSemaphorePermit>,
-    publication: Option<MutationAdmission>,
-    coordinator: Arc<PublicationCoordinator>,
-    entry_path: PathBuf,
-    block_manager: Arc<AsyncRwLock<BlockManager>>,
     completion: Option<oneshot::Receiver<bool>>,
 }
 
@@ -30,31 +23,20 @@ impl InFlightWriteRecord {
     fn new(
         inner: Box<dyn WriteRecord + Sync + Send>,
         permit: Option<OwnedSemaphorePermit>,
-        publication: MutationAdmission,
-        coordinator: Arc<PublicationCoordinator>,
-        entry_path: PathBuf,
-        block_manager: Arc<AsyncRwLock<BlockManager>>,
         completion: oneshot::Receiver<bool>,
     ) -> Self {
         Self {
             inner,
             _permit: permit,
-            publication: Some(publication),
-            coordinator,
-            entry_path,
-            block_manager,
             completion: Some(completion),
         }
     }
 
-    async fn release_publication_after(&mut self, terminal: bool) {
+    async fn wait_for_completion_after(&mut self, terminal: bool) {
         if terminal {
             if let Some(completion) = self.completion.take() {
                 let _ = completion.await;
             }
-            self.publication.take();
-            self.coordinator
-                .schedule_publish(self.entry_path.clone(), Arc::clone(&self.block_manager));
         }
     }
 }
@@ -64,7 +46,7 @@ impl WriteRecord for InFlightWriteRecord {
     async fn send(&mut self, chunk: WriteChunk) -> Result<(), ReductError> {
         let terminal = chunk.is_err() || chunk.as_ref().is_ok_and(Option::is_none);
         let result = self.inner.send(chunk).await;
-        self.release_publication_after(terminal).await;
+        self.wait_for_completion_after(terminal).await;
         result
     }
 
@@ -75,7 +57,7 @@ impl WriteRecord for InFlightWriteRecord {
     ) -> Result<(), ReductError> {
         let terminal = chunk.is_err() || chunk.as_ref().is_ok_and(Option::is_none);
         let result = self.inner.send_timeout(chunk, timeout).await;
-        self.release_publication_after(terminal).await;
+        self.wait_for_completion_after(terminal).await;
         result
     }
 }
@@ -102,11 +84,6 @@ impl Entry {
         labels: Labels,
     ) -> Result<Box<dyn WriteRecord + Sync + Send>, ReductError> {
         self.ensure_not_deleting().await?;
-        let publication = self.publication.begin_mutation(&self.path).await?;
-        {
-            let mut block_manager = self.block_manager.write().await?;
-            block_manager.set_mutation_batch(publication.token.clone());
-        }
         let permit = self.acquire_writer_slot().await?;
         self.system_behavior.prepare_write(self, &labels).await?;
 
@@ -181,21 +158,16 @@ impl Entry {
                                 block.insert_or_update_record(record);
                             }
 
-                            let (writer, completion) = RecordWriter::try_new_in_batch(
+                            let (writer, completion) = RecordWriter::try_new_with_completion(
                                 Arc::clone(&self.block_manager),
                                 block_ref,
                                 time,
-                                publication.token.clone(),
                             )
                             .await?;
 
                             return Ok(Box::new(InFlightWriteRecord::new(
                                 Box::new(writer),
                                 permit,
-                                publication,
-                                Arc::clone(&self.publication),
-                                self.path.clone(),
-                                Arc::clone(&self.block_manager),
                                 completion,
                             )));
                         };
@@ -234,20 +206,12 @@ impl Entry {
         Self::prepare_block_for_writing(&mut block_ref, time, content_size, content_type, labels)
             .await?;
 
-        let (writer, completion) = RecordWriter::try_new_in_batch(
-            Arc::clone(&self.block_manager),
-            block_ref,
-            time,
-            publication.token.clone(),
-        )
-        .await?;
+        let (writer, completion) =
+            RecordWriter::try_new_with_completion(Arc::clone(&self.block_manager), block_ref, time)
+                .await?;
         Ok(Box::new(InFlightWriteRecord::new(
             Box::new(writer),
             permit,
-            publication,
-            Arc::clone(&self.publication),
-            self.path.clone(),
-            Arc::clone(&self.block_manager),
             completion,
         )))
     }
