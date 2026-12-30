@@ -13,9 +13,13 @@ pub(crate) fn parse_duration_to_micros(duration_string: &str) -> Result<i64, Red
         return Err(unprocessable_entity!("Duration literal cannot be empty"));
     }
 
-    let mut total_usecs = 0;
+    let mut total_usecs: i64 = 0;
     for part in duration_string.split_whitespace() {
-        total_usecs += parse_single_duration_to_micros(part)?;
+        total_usecs = total_usecs
+            .checked_add(parse_single_duration_to_micros(part)?)
+            .ok_or_else(|| {
+                unprocessable_entity!("Duration literal is out of range: {}", duration_string)
+            })?;
     }
 
     Ok(total_usecs)
@@ -34,18 +38,24 @@ fn parse_single_duration_to_micros(duration_string: &str) -> Result<i64, ReductE
         .parse()
         .map_err(|_| unprocessable_entity!("Invalid duration value: {}", duration_string))?;
 
-    match unit_part.as_str() {
-        "us" => Ok(value),
-        "ms" => Ok(value * 1_000),
-        "s" => Ok(value * 1_000_000),
-        "m" => Ok(value * 60_000_000),
-        "h" => Ok(value * 3_600_000_000),
-        "d" => Ok(value * 86_400_000_000),
-        _ => Err(unprocessable_entity!(
-            "Invalid duration unit: {}",
-            unit_part
-        )),
-    }
+    let factor: i64 = match unit_part.as_str() {
+        "us" => 1,
+        "ms" => 1_000,
+        "s" => 1_000_000,
+        "m" => 60_000_000,
+        "h" => 3_600_000_000,
+        "d" => 86_400_000_000,
+        _ => {
+            return Err(unprocessable_entity!(
+                "Invalid duration unit: {}",
+                unit_part
+            ));
+        }
+    };
+
+    value.checked_mul(factor).ok_or_else(|| {
+        unprocessable_entity!("Duration literal is out of range: {}", duration_string)
+    })
 }
 
 #[cfg(test)]
@@ -69,6 +79,9 @@ mod tests {
     #[case("abc")]
     #[case("2.5m")]
     #[case("1h,2m")]
+    #[case("10000000000h")]
+    #[case("-10000000000h")]
+    #[case("2562047h 2562047h")]
     fn rejects_invalid_duration(#[case] literal: &str) {
         assert!(parse_duration_to_micros(literal).is_err());
     }
