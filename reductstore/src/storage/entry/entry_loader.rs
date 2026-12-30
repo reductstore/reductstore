@@ -18,7 +18,7 @@ use crate::core::file_cache::FileCache;
 use crate::core::sync::AsyncRwLock;
 use crate::storage::block_manager::block_index::BlockIndex;
 use crate::storage::block_manager::compress::CompressionAlgorithm;
-use crate::storage::block_manager::wal::{create_wal, WalEntry};
+use crate::storage::block_manager::wal::WalEntry;
 use crate::storage::block_manager::{
     BlockManager, BLOCK_INDEX_FILE, COMPRESSED_DATA_FILE_EXT, COMPRESSED_DESCRIPTOR_FILE_EXT,
     DATA_FILE_EXT, DESCRIPTOR_FILE_EXT,
@@ -120,7 +120,7 @@ impl EntryLoader {
         };
 
         if cfg.role != Replica {
-            Self::restore_uncommitted_changes(path.clone(), &mut entry, &file_cache).await?;
+            Self::restore_uncommitted_changes(&path, &entry).await?;
         }
 
         if cfg.role != Replica && cfg.engine_config.enable_integrity_checks {
@@ -482,12 +482,10 @@ impl EntryLoader {
     }
 
     async fn restore_uncommitted_changes(
-        entry_path: PathBuf,
-        entry: &mut Entry,
-        file_cache: &Arc<FileCache>,
+        entry_path: &PathBuf,
+        entry: &Entry,
     ) -> Result<(), ReductError> {
-        let mut wal = create_wal(entry_path.clone(), Arc::clone(&file_cache)).await?;
-        let wal_blocks = wal.list().await?;
+        let wal_blocks = entry.block_manager.read().await?.wal().list().await?;
         if !wal_blocks.is_empty() {
             warn!(
                 "Recovering uncommitted changes from WALs for entry: {:?}",
@@ -496,11 +494,11 @@ impl EntryLoader {
 
             let mut block_manager = entry.block_manager.write().await?;
             for block_id in wal_blocks {
-                let wal_entries = match wal.read(block_id).await {
+                let wal_entries = match block_manager.wal().read(block_id).await {
                     Ok(entries) => entries,
                     Err(err) => {
                         error!("Failed to read WAL for block {}: {}", block_id, err);
-                        wal.remove(block_id).await?;
+                        block_manager.wal_mut().remove(block_id).await?;
                         continue;
                     }
                 };
@@ -579,6 +577,267 @@ impl EntryLoader {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::backend::file::AccessMode;
+    use crate::backend::{Backend, ObjectMetadata, StorageBackend};
+    use crate::cfg::InstanceRole;
+    use crate::storage::block_manager::wal::create_wal;
+    use crate::storage::proto::{record, us_to_ts, Record};
+    use async_trait::async_trait;
+    use reduct_base::io::ReadRecord;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct CountingBackend {
+        root: PathBuf,
+        wal_lists: Arc<AtomicUsize>,
+        remote_wal: Option<(PathBuf, PathBuf, Arc<AtomicUsize>)>,
+    }
+
+    #[async_trait]
+    impl StorageBackend for CountingBackend {
+        fn path(&self) -> &PathBuf {
+            &self.root
+        }
+        async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            tokio::fs::rename(from, to).await
+        }
+        async fn remove(&self, path: &Path) -> std::io::Result<()> {
+            tokio::fs::remove_file(path).await
+        }
+        async fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            tokio::fs::remove_dir_all(path).await
+        }
+        async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            tokio::fs::create_dir_all(path).await
+        }
+        async fn read_dir(&self, path: &Path) -> std::io::Result<Vec<PathBuf>> {
+            if path.file_name().is_some_and(|name| name == ".wal") {
+                self.wal_lists.fetch_add(1, Ordering::SeqCst);
+                return Ok(self
+                    .remote_wal
+                    .as_ref()
+                    .filter(|(target, _, _)| target.parent() == Some(path))
+                    .map(|(target, _, _)| vec![target.clone()])
+                    .unwrap_or_default());
+            }
+            let mut entries = tokio::fs::read_dir(path).await?;
+            let mut paths = Vec::new();
+            while let Some(entry) = entries.next_entry().await? {
+                paths.push(entry.path());
+            }
+            Ok(paths)
+        }
+        async fn try_exists(&self, path: &Path) -> std::io::Result<bool> {
+            path.try_exists()
+        }
+        async fn upload(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn download(&self, path: &Path) -> std::io::Result<()> {
+            if let Some((target, source, downloads)) = &self.remote_wal {
+                if path == target {
+                    tokio::fs::copy(source, target).await?;
+                    downloads.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        }
+        async fn update_local_cache(&self, _: &Path, _: &AccessMode) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn invalidate_locally_cached_files(&self) -> Vec<PathBuf> {
+            vec![]
+        }
+        async fn remove_from_local_cache_if_unused(&self, _: &Path) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        async fn get_stats(&self, _: &Path) -> std::io::Result<Option<ObjectMetadata>> {
+            Ok(None)
+        }
+        async fn remove_from_local_cache(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(InstanceRole::Primary, true)]
+    #[case(InstanceRole::Primary, false)]
+    #[case(InstanceRole::Replica, true)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_discovers_wal_once_and_recovers_local_changes(
+        #[case] role: InstanceRole,
+        #[case] indexed: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bucket/entry");
+        std::fs::create_dir_all(&path).unwrap();
+        let lists = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(FileCache::new(
+            128,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        ));
+        cache.stop_sync_worker();
+        cache
+            .set_storage_backend(Backend::from_backend(Box::new(CountingBackend {
+                root: dir.path().to_path_buf(),
+                wal_lists: lists.clone(),
+                remote_wal: None,
+            })))
+            .await;
+        if indexed {
+            BlockIndex::new(path.join(BLOCK_INDEX_FILE), cache.clone())
+                .save()
+                .await
+                .unwrap();
+        }
+        std::fs::write(path.join("1.blk"), b"data").unwrap();
+        let mut wal = create_wal(path.clone(), cache.clone()).await.unwrap();
+        wal.append(
+            1,
+            WalEntry::WriteRecord(Record {
+                timestamp: Some(us_to_ts(&1)),
+                begin: 0,
+                end: 4,
+                content_type: "text/plain".to_string(),
+                state: record::State::Finished as i32,
+                labels: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        wal.append(2, WalEntry::RemoveBlock).await.unwrap();
+        drop(wal);
+        std::fs::write(path.join(".wal/3.wal"), b"corrupt").unwrap();
+        lists.store(0, Ordering::SeqCst);
+        let replica = role == Replica;
+        let mut cfg = Cfg {
+            role,
+            ..Default::default()
+        };
+        cfg.engine_config.enable_integrity_checks = true;
+        let restored = EntryLoader::restore_entry(
+            path.clone(),
+            EntrySettings {
+                max_block_size: 1024,
+                max_block_records: 100,
+            },
+            Arc::new(cfg),
+            Default::default(),
+            cache,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(lists.load(Ordering::SeqCst), 1);
+        let bm = restored.block_manager.read().await.unwrap();
+        assert_eq!(bm.index().record_count(), if replica { 0 } else { 1 });
+        assert_eq!(bm.has_pending_wal().await.unwrap(), replica);
+        assert_eq!(path.join(".wal/1.wal").exists(), replica);
+        assert_eq!(path.join(".wal/2.wal").exists(), replica);
+        assert_eq!(path.join(".wal/3.wal").exists(), replica);
+        drop(bm);
+        if !replica {
+            let mut reader = restored.begin_read(1).await.unwrap();
+            assert_eq!(reader.meta().content_length(), 4);
+            assert_eq!(
+                reader.read_chunk().unwrap().unwrap(),
+                Bytes::from_static(b"data")
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_downloads_remotely_listed_wal_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bucket/entry");
+        let source = dir.path().join("remote/entry");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+
+        let setup_cache = FileCache::with_local_backend(dir.path().to_path_buf())
+            .await
+            .unwrap();
+        setup_cache.stop_sync_worker();
+        let mut wal = create_wal(source.clone(), setup_cache.clone())
+            .await
+            .unwrap();
+        wal.append(
+            1,
+            WalEntry::WriteRecord(Record {
+                timestamp: Some(us_to_ts(&1)),
+                begin: 0,
+                end: 4,
+                content_type: "text/plain".to_string(),
+                state: record::State::Finished as i32,
+                labels: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        drop(wal);
+        drop(setup_cache);
+
+        let lists = Arc::new(AtomicUsize::new(0));
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let target = path.join(".wal/1.wal");
+        let cache = Arc::new(FileCache::new(
+            128,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        ));
+        cache.stop_sync_worker();
+        cache
+            .set_storage_backend(Backend::from_backend(Box::new(CountingBackend {
+                root: dir.path().to_path_buf(),
+                wal_lists: lists.clone(),
+                remote_wal: Some((target.clone(), source.join(".wal/1.wal"), downloads.clone())),
+            })))
+            .await;
+        BlockIndex::new(path.join(BLOCK_INDEX_FILE), cache.clone())
+            .save()
+            .await
+            .unwrap();
+        std::fs::write(path.join("1.blk"), b"data").unwrap();
+        assert!(!target.exists());
+
+        let restored = EntryLoader::restore_entry(
+            path,
+            EntrySettings {
+                max_block_size: 1024,
+                max_block_records: 100,
+            },
+            Arc::new(Cfg::default()),
+            Default::default(),
+            cache,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(lists.load(Ordering::SeqCst), 1);
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        assert!(
+            !target.exists(),
+            "recovery should remove the downloaded WAL"
+        );
+        let bm = restored.block_manager.read().await.unwrap();
+        assert_eq!(bm.index().record_count(), 1);
+        assert!(!bm.has_pending_wal().await.unwrap());
+        drop(bm);
+        let mut reader = restored.begin_read(1).await.unwrap();
+        assert_eq!(reader.meta().content_length(), 4);
+        assert_eq!(
+            reader.read_chunk().unwrap().unwrap(),
+            Bytes::from_static(b"data")
+        );
     }
 }
 

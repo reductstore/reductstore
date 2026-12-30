@@ -136,6 +136,14 @@ impl BlockManager {
         Ok(!self.wal.list().await?.is_empty())
     }
 
+    pub(in crate::storage) fn wal(&self) -> &(dyn Wal + Sync + Send) {
+        self.wal.as_ref()
+    }
+
+    pub(in crate::storage) fn wal_mut(&mut self) -> &mut (dyn Wal + Sync + Send) {
+        self.wal.as_mut()
+    }
+
     pub(super) async fn write_or_create_mutation(
         &self,
         path: &PathBuf,
