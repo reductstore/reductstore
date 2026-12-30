@@ -14,6 +14,7 @@ use crate::storage::folder_keeper::FolderKeeper;
 use crate::storage::in_flight::InFlightIoLimiter;
 use crate::storage::proto::BucketSettings as ProtoBucketSettings;
 use crate::storage::usage::UsageCounters;
+use futures::{stream, Stream, StreamExt};
 use log::error;
 use prost::bytes::Bytes;
 use prost::Message;
@@ -22,10 +23,13 @@ use reduct_base::internal_server_error;
 use reduct_base::msg::bucket_api::BucketSettings;
 use reduct_base::msg::status::ResourceStatus;
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::io::{Read, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+const ENTRY_RESTORE_CONCURRENCY: usize = 4;
 
 #[derive(Default)]
 pub(crate) struct BucketBuilder {
@@ -193,8 +197,10 @@ impl BucketBuilder {
         }
 
         let mut size_estimate: u64 = 0;
-        for (entry_name, task) in task_set {
-            match task.await {
+        let restorations = buffer_entry_restorations(task_set);
+        futures::pin_mut!(restorations);
+        while let Some((entry_name, result)) = restorations.next().await {
+            match result {
                 Ok(Some(entry)) => {
                     size_estimate += entry.size().await?;
                     entries.insert(entry.name().to_string(), entry);
@@ -236,5 +242,66 @@ impl BucketBuilder {
             quota_wait_notify: AsyncRwLock::new(None),
             estimate_size_lock: AsyncRwLock::new(size_estimate),
         })
+    }
+}
+
+fn buffer_entry_restorations<F: Future>(
+    tasks: impl IntoIterator<Item = (String, F)>,
+) -> impl Stream<Item = (String, F::Output)> {
+    stream::iter(
+        tasks
+            .into_iter()
+            .map(|(name, task)| async move { (name, task.await) }),
+    )
+    .buffer_unordered(ENTRY_RESTORE_CONCURRENCY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn entry_restorations_are_bounded_and_complete_out_of_order() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut senders = Vec::new();
+        let tasks = (0..ENTRY_RESTORE_CONCURRENCY + 1)
+            .map(|i| {
+                let (sender, receiver) = oneshot::channel();
+                senders.push(Some(sender));
+                let started = Arc::clone(&started);
+                (i.to_string(), async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    receiver.await.unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let restorations = buffer_entry_restorations(tasks);
+        futures::pin_mut!(restorations);
+        assert!(futures::poll!(restorations.next()).is_pending());
+        assert_eq!(started.load(Ordering::SeqCst), ENTRY_RESTORE_CONCURRENCY);
+
+        senders[1].take().unwrap().send(1).unwrap();
+        assert_eq!(restorations.next().await, Some(("1".to_string(), 1)));
+        assert!(futures::poll!(restorations.next()).is_pending());
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            ENTRY_RESTORE_CONCURRENCY + 1
+        );
+
+        for (i, sender) in senders.into_iter().enumerate() {
+            if let Some(sender) = sender {
+                sender.send(i).unwrap();
+            }
+        }
+        let mut remaining = restorations.collect::<Vec<_>>().await;
+        remaining.sort();
+        let expected = (0..ENTRY_RESTORE_CONCURRENCY + 1)
+            .filter(|&i| i != 1)
+            .map(|i| (i.to_string(), i))
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, expected);
     }
 }
