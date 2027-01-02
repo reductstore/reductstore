@@ -57,6 +57,10 @@ pub struct ObjectMetadata {
 #[async_trait]
 pub trait StorageBackend {
     fn path(&self) -> &PathBuf;
+    /// Whether a missing local file establishes that the object itself is absent.
+    fn is_local(&self) -> bool {
+        false
+    }
     async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()>;
 
     async fn remove(&self, path: &Path) -> std::io::Result<()>;

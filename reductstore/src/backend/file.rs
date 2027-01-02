@@ -75,6 +75,22 @@ impl OpenOptions {
     }
 
     pub async fn open<P: AsRef<std::path::Path>>(&mut self, path: P) -> std::io::Result<File> {
+        self.open_inner(path, false).await.map(|file| file.unwrap())
+    }
+
+    /// Return None only for a confirmed absent remote object or local file.
+    pub(crate) async fn open_if_exists<P: AsRef<std::path::Path>>(
+        &mut self,
+        path: P,
+    ) -> std::io::Result<Option<File>> {
+        self.open_inner(path, true).await
+    }
+
+    async fn open_inner<P: AsRef<std::path::Path>>(
+        &mut self,
+        path: P,
+        missing_is_none: bool,
+    ) -> std::io::Result<Option<File>> {
         let create = self.create && !self.ignore_write;
         if self.ignore_write {
             self.inner.write(false);
@@ -91,17 +107,29 @@ impl OpenOptions {
             }
         }
 
-        if !full_path.exists() {
+        if !full_path.try_exists()? {
             // the call initiates downloading the file from remote storage if needed
             if let Err(err) = self.backend.download(&full_path).await {
+                if missing_is_none && is_remote_object_not_found(&err) {
+                    return Ok(None);
+                }
                 if !create || !is_remote_object_not_found(&err) {
                     return Err(err);
                 }
             }
         }
 
-        let file = self.inner.open(full_path.clone())?;
-        Ok(File {
+        let file = match self.inner.open(full_path.clone()) {
+            Err(err)
+                if missing_is_none
+                    && self.backend.is_local()
+                    && err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        };
+        Ok(Some(File {
             inner: file,
             backend: Arc::clone(&self.backend),
             path: full_path,
@@ -111,7 +139,7 @@ impl OpenOptions {
             is_locally_synced: true,
             mode: self.mode.clone(),
             ignore_write: self.ignore_write,
-        })
+        }))
     }
 }
 

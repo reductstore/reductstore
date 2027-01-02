@@ -112,7 +112,7 @@ impl BucketBuilder {
             Some(file_cache) => file_cache,
             None => FileCache::with_local_backend(path.clone()).await?,
         };
-        let folder_keeper = FolderKeeper::new(path.clone(), &cfg, Arc::clone(&file_cache)).await;
+        let folder_keeper = FolderKeeper::new(path.clone(), &cfg, Arc::clone(&file_cache)).await?;
 
         let bucket = Bucket {
             name,
@@ -174,7 +174,7 @@ impl BucketBuilder {
         let mut entries = BTreeMap::new();
         let mut task_set = Vec::new();
         let folder_keeper =
-            FolderKeeper::new(path.clone(), cfg.as_ref(), Arc::clone(&file_cache)).await;
+            FolderKeeper::new(path.clone(), cfg.as_ref(), Arc::clone(&file_cache)).await?;
 
         for entry_path in folder_keeper.list_folders().await? {
             let entry_name = normalize_entry_name(

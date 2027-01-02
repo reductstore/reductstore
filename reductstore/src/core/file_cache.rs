@@ -362,6 +362,24 @@ impl FileCache {
     ///
     /// A file reference
     pub async fn read(&self, path: &PathBuf, pos: SeekFrom) -> Result<FileGuard, ReductError> {
+        Ok(self.read_inner(path, pos, false).await?.unwrap())
+    }
+
+    /// Read a file, returning None only when the file or remote object is absent.
+    pub async fn read_if_exists(
+        &self,
+        path: &PathBuf,
+        pos: SeekFrom,
+    ) -> Result<Option<FileGuard>, ReductError> {
+        self.read_inner(path, pos, true).await
+    }
+
+    async fn read_inner(
+        &self,
+        path: &PathBuf,
+        pos: SeekFrom,
+        missing_is_none: bool,
+    ) -> Result<Option<FileGuard>, ReductError> {
         let _invalidation_guard = self.lock_path(path).await?;
         let cache = self.cache.read().await?;
         let _access_guard = Self::reserve_access(&self.pending_accesses, path)?;
@@ -370,7 +388,21 @@ impl FileCache {
         let file = if let Some(file) = cached_file {
             file
         } else {
-            let file = self.open_read_file(path).await?;
+            let file = if missing_is_none {
+                let backend = self.backend.read().await?;
+                let Some(file) = backend
+                    .open_options()
+                    .read(true)
+                    .ignore_write(self.read_only.load(Ordering::Relaxed))
+                    .open_if_exists(path)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                Arc::new(AsyncRwLock::new(file))
+            } else {
+                self.open_read_file(path).await?
+            };
             self.insert_file_cached(path, file.clone()).await?;
             file
         };
@@ -381,7 +413,7 @@ impl FileCache {
         }
 
         lock.access().await?;
-        Ok(lock)
+        Ok(Some(lock))
     }
 
     /// Get a file descriptor for writing
@@ -702,7 +734,7 @@ pub(crate) fn build_test_file_cache() -> Arc<FileCache> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use futures::executor;
