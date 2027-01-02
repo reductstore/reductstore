@@ -237,11 +237,6 @@ impl FileCache {
             files_to_sync.truncate(FILE_CACHE_SYNC_BATCH_SIZE);
         }
 
-        let concurrency = if force {
-            1
-        } else {
-            FILE_CACHE_SYNC_CONCURRENCY
-        };
         let mut syncs = stream::iter(files_to_sync.into_iter().map(|(path, file, _)| async move {
             let mut file_lock = if force {
                 file.write().await?
@@ -259,9 +254,19 @@ impl FileCache {
             }
             Ok::<(), ReductError>(())
         }))
-        .buffer_unordered(concurrency);
+        .buffer_unordered(FILE_CACHE_SYNC_CONCURRENCY);
+        // Finish all candidates before reporting the first lock failure, so an error
+        // does not cancel other in-flight uploads. Upload errors remain best-effort.
+        let mut first_error = None;
         while let Some(result) = syncs.next().await {
-            result?;
+            if let Err(err) = result {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
 
         Ok(())
@@ -2140,6 +2145,123 @@ pub(crate) mod tests {
                     .clone();
                 assert_eq!(file.read().await.unwrap().is_synced(), path != first);
             }
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn force_sync_limits_concurrency_and_drains_all_candidates_after_failure(
+            tmp_dir: PathBuf,
+        ) {
+            use std::task::Poll;
+
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let permits = Arc::new(tokio::sync::Semaphore::new(0));
+            let backend = Backend::from_backend(Box::new(GatedUploadBackend {
+                path: tmp_dir.clone(),
+                started: started_tx,
+                permits: Arc::clone(&permits),
+                first: AtomicBool::new(true),
+            }));
+            let count = FILE_CACHE_SYNC_BATCH_SIZE + 3;
+            let cache = FileCache::new(count, Duration::from_secs(60), Duration::from_secs(60));
+            cache.stop_sync_worker();
+            cache.set_storage_backend(backend).await;
+            let paths: Vec<_> = (0..count)
+                .map(|i| tmp_dir.join(format!("{i}.txt")))
+                .collect();
+            for path in &paths {
+                fs::write(path, b"existing").unwrap();
+                cache
+                    .write_or_create(path, SeekFrom::Start(0))
+                    .await
+                    .unwrap()
+                    .write_all(b"dirty")
+                    .unwrap();
+            }
+
+            let sync = cache.force_sync_all();
+            futures::pin_mut!(sync);
+            tokio::task::yield_now().await;
+            assert!(matches!(futures::poll!(sync.as_mut()), Poll::Pending));
+            let failed = started_rx.try_recv().unwrap();
+            for _ in 1..FILE_CACHE_SYNC_CONCURRENCY {
+                started_rx
+                    .try_recv()
+                    .expect("uploads must reach the concurrency limit");
+            }
+            assert!(
+                started_rx.try_recv().is_err(),
+                "upload exceeded the concurrency limit"
+            );
+
+            permits.add_permits(1);
+            assert!(matches!(futures::poll!(sync.as_mut()), Poll::Pending));
+            started_rx
+                .try_recv()
+                .expect("another upload must start after failure");
+            assert!(
+                started_rx.try_recv().is_err(),
+                "upload exceeded the concurrency limit"
+            );
+
+            permits.add_permits(count - 1);
+            sync.await.unwrap();
+            for _ in (FILE_CACHE_SYNC_CONCURRENCY + 1)..count {
+                started_rx
+                    .try_recv()
+                    .expect("every candidate must be attempted");
+            }
+            assert!(started_rx.try_recv().is_err());
+            for path in paths {
+                let file = cache
+                    .cache
+                    .read()
+                    .await
+                    .unwrap()
+                    .get(&path)
+                    .unwrap()
+                    .clone();
+                assert_eq!(file.read().await.unwrap().is_synced(), path != failed);
+            }
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn force_sync_waits_for_busy_file(tmp_dir: PathBuf) {
+            use std::task::Poll;
+
+            let path = tmp_dir.join("busy.txt");
+            let backend = build_backend(|mock| {
+                expect_path(mock, &tmp_dir, 1);
+                expect_update_local_cache(mock, &path, AccessMode::ReadWrite, 1);
+                mock.expect_invalidate_locally_cached_files()
+                    .returning(Vec::new)
+                    .times(1);
+                expect_upload(mock, &path, 1);
+            });
+            fs::write(&path, b"existing").unwrap();
+            let cache = build_cache(backend);
+            let mut file = cache
+                .write_or_create(&path, SeekFrom::Start(0))
+                .await
+                .unwrap();
+            file.write_all(b"dirty").unwrap();
+
+            let sync = cache.force_sync_all();
+            futures::pin_mut!(sync);
+            assert!(matches!(futures::poll!(sync.as_mut()), Poll::Pending));
+            assert!(!file.is_synced());
+            drop(file);
+            sync.await.unwrap();
+            let file = cache
+                .cache
+                .read()
+                .await
+                .unwrap()
+                .get(&path)
+                .unwrap()
+                .clone();
+            assert!(file.read().await.unwrap().is_synced());
         }
 
         #[rstest]
