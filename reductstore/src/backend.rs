@@ -17,6 +17,36 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 
+/// Identifies a remote object that does not exist.
+#[derive(Debug)]
+pub struct RemoteObjectNotFound {
+    key: String,
+}
+
+impl std::fmt::Display for RemoteObjectNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Remote object not found: {}", self.key)
+    }
+}
+
+impl std::error::Error for RemoteObjectNotFound {}
+
+/// Create a download error indicating that the remote object is missing.
+pub fn remote_object_not_found(key: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        RemoteObjectNotFound {
+            key: key.to_owned(),
+        },
+    )
+}
+
+/// Distinguish a missing remote object from ordinary filesystem errors.
+pub fn is_remote_object_not_found(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<RemoteObjectNotFound>())
+}
+
 #[derive(Default)]
 pub struct ObjectMetadata {
     #[allow(dead_code)]
@@ -27,6 +57,10 @@ pub struct ObjectMetadata {
 #[async_trait]
 pub trait StorageBackend {
     fn path(&self) -> &PathBuf;
+    /// Whether a missing local file establishes that the object itself is absent.
+    fn is_local(&self) -> bool {
+        false
+    }
     async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()>;
 
     async fn remove(&self, path: &Path) -> std::io::Result<()>;
@@ -41,6 +75,7 @@ pub trait StorageBackend {
 
     async fn upload(&self, path: &Path) -> std::io::Result<()>;
 
+    /// Download a remote object, using `remote_object_not_found` only when it is absent.
     async fn download(&self, path: &Path) -> std::io::Result<()>;
 
     async fn update_local_cache(&self, path: &Path, mode: &AccessMode) -> std::io::Result<()>;
@@ -227,9 +262,6 @@ mod tests {
             let path = mock_backend.path().join("test.txt").clone();
 
             // download because it is not cached yet
-            mock_backend
-                .expect_try_exists()
-                .returning(move |_| Ok(true));
             mock_backend.expect_download().returning(move |p| {
                 assert_eq!(path, p);
                 Ok(())

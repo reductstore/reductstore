@@ -18,6 +18,10 @@ impl FileSystemBackend {
 
 #[async_trait]
 impl StorageBackend for FileSystemBackend {
+    fn is_local(&self) -> bool {
+        true
+    }
+
     fn path(&self) -> &PathBuf {
         &self.path
     }

@@ -5,6 +5,7 @@ use crate::backend::file::{AccessMode, File};
 use crate::backend::{Backend, ObjectMetadata};
 use crate::core::cache::Cache;
 use crate::core::sync::{AsyncRwLock, RwLock};
+use futures::{stream, StreamExt};
 use log::{debug, warn};
 use reduct_base::error::ReductError;
 use reduct_base::internal_server_error;
@@ -23,6 +24,7 @@ pub(crate) const FILE_CACHE_TIME_TO_LIVE: Duration = Duration::from_secs(60);
 
 pub(crate) const FILE_CACHE_SYNC_INTERVAL: Duration = Duration::from_millis(10);
 const FILE_CACHE_SYNC_BATCH_SIZE: usize = 16;
+const FILE_CACHE_SYNC_CONCURRENCY: usize = 4;
 
 pub(crate) type FileLock = Arc<AsyncRwLock<File>>;
 pub(crate) type FileGuard = OwnedRwLockWriteGuard<File>;
@@ -229,31 +231,42 @@ impl FileCache {
             }
         }
 
-        // For scheduled synchronization we syn only a batch of files that are the most overdue for synchronization
+        // For scheduled synchronization, sync only the most overdue batch.
         if !force {
             files_to_sync.sort_by(|a, b| a.2.cmp(&b.2));
             files_to_sync.truncate(FILE_CACHE_SYNC_BATCH_SIZE);
         }
 
-        for (path, file, _) in files_to_sync {
+        let mut syncs = stream::iter(files_to_sync.into_iter().map(|(path, file, _)| async move {
             let mut file_lock = if force {
                 file.write().await?
             } else {
                 let Some(file) = file.try_write() else {
-                    continue;
+                    return Ok(());
                 };
                 file
             };
 
-            let result = file_lock.sync_all().await;
-            if let Err(err) = result {
-                // ignore not found errors, since file can be removed while we are syncing,
-                // it's better than holding the file lock for too long and preventing other operations on the file
+            if let Err(err) = file_lock.sync_all().await {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     debug!("Failed to sync file {}: {}", path.display(), err);
                 }
-                continue;
             }
+            Ok::<(), ReductError>(())
+        }))
+        .buffer_unordered(FILE_CACHE_SYNC_CONCURRENCY);
+        // Finish all candidates before reporting the first lock failure, so an error
+        // does not cancel other in-flight uploads. Upload errors remain best-effort.
+        let mut first_error = None;
+        while let Some(result) = syncs.next().await {
+            if let Err(err) = result {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
 
         Ok(())
@@ -354,6 +367,24 @@ impl FileCache {
     ///
     /// A file reference
     pub async fn read(&self, path: &PathBuf, pos: SeekFrom) -> Result<FileGuard, ReductError> {
+        Ok(self.read_inner(path, pos, false).await?.unwrap())
+    }
+
+    /// Read a file, returning None only when the file or remote object is absent.
+    pub async fn read_if_exists(
+        &self,
+        path: &PathBuf,
+        pos: SeekFrom,
+    ) -> Result<Option<FileGuard>, ReductError> {
+        self.read_inner(path, pos, true).await
+    }
+
+    async fn read_inner(
+        &self,
+        path: &PathBuf,
+        pos: SeekFrom,
+        missing_is_none: bool,
+    ) -> Result<Option<FileGuard>, ReductError> {
         let _invalidation_guard = self.lock_path(path).await?;
         let cache = self.cache.read().await?;
         let _access_guard = Self::reserve_access(&self.pending_accesses, path)?;
@@ -362,7 +393,21 @@ impl FileCache {
         let file = if let Some(file) = cached_file {
             file
         } else {
-            let file = self.open_read_file(path).await?;
+            let file = if missing_is_none {
+                let backend = self.backend.read().await?;
+                let Some(file) = backend
+                    .open_options()
+                    .read(true)
+                    .ignore_write(self.read_only.load(Ordering::Relaxed))
+                    .open_if_exists(path)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                Arc::new(AsyncRwLock::new(file))
+            } else {
+                self.open_read_file(path).await?
+            };
             self.insert_file_cached(path, file.clone()).await?;
             file
         };
@@ -373,7 +418,7 @@ impl FileCache {
         }
 
         lock.access().await?;
-        Ok(lock)
+        Ok(Some(lock))
     }
 
     /// Get a file descriptor for writing
@@ -694,7 +739,7 @@ pub(crate) fn build_test_file_cache() -> Arc<FileCache> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use futures::executor;
@@ -737,16 +782,11 @@ mod tests {
         mock.expect_path().return_const(root.clone()).times(times);
     }
 
-    fn expect_try_exists(
-        mock: &mut MockStorageBackend,
-        path: &PathBuf,
-        exists: bool,
-        times: usize,
-    ) {
+    fn expect_missing_download(mock: &mut MockStorageBackend, path: &PathBuf, times: usize) {
         let expected = path.clone();
-        mock.expect_try_exists()
+        mock.expect_download()
             .withf(move |path| path == expected.as_path())
-            .returning(move |_| Ok(exists))
+            .returning(|_| Err(crate::backend::remote_object_not_found("test object")))
             .times(times);
     }
 
@@ -878,7 +918,7 @@ mod tests {
                     fs::create_dir_all(path)?;
                     Ok(())
                 });
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 mock.expect_invalidate_locally_cached_files()
                     .returning(Vec::new)
@@ -989,7 +1029,7 @@ mod tests {
                     fs::create_dir_all(path)?;
                     Ok(())
                 });
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
             });
             let cache = build_cache(backend);
@@ -1020,7 +1060,7 @@ mod tests {
             let file_path = tmp_dir.join("blocks.idx");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
             });
             let cache = build_cache(backend);
@@ -1048,7 +1088,7 @@ mod tests {
             let file_path = tmp_dir.join("blocks.idx");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 mock.expect_upload()
                     .returning(|_| Err(std::io::Error::from(ErrorKind::Other)))
@@ -1083,7 +1123,7 @@ mod tests {
             let file_path = tmp_dir.join("blocks.idx");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
             });
             let cache = build_cache(backend);
@@ -1135,7 +1175,7 @@ mod tests {
             let file_path = tmp_dir.join("blocks.idx");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 2);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 expect_upload(mock, &file_path, 1);
             });
@@ -1161,7 +1201,7 @@ mod tests {
             let file_path = tmp_dir.join("blocks.idx");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 expect_upload(mock, &file_path, 1);
             });
@@ -1200,7 +1240,7 @@ mod tests {
             let file_path = tmp_dir.join("stale.wal");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 2);
-                expect_try_exists(mock, &file_path, false, 2);
+                expect_missing_download(mock, &file_path, 2);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 expect_remove(mock, &file_path, 1);
             });
@@ -1379,7 +1419,7 @@ mod tests {
             let first_upload = Arc::new(AtomicBool::new(true));
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 let first_upload = Arc::clone(&first_upload);
                 mock.expect_upload().returning(move |_| {
@@ -1440,7 +1480,7 @@ mod tests {
             let file_path = tmp_dir.join("blocks.idx");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 expect_upload(mock, &file_path, 1);
             });
@@ -1479,7 +1519,7 @@ mod tests {
             let file_path = tmp_dir.join("blocks.idx");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
             });
             let cache = build_cache(backend);
@@ -1552,7 +1592,7 @@ mod tests {
         let file_path = tmp_dir.join("test_write_or_create.txt");
         let backend = build_backend(|mock| {
             expect_path(mock, &tmp_dir, 1);
-            expect_try_exists(mock, &file_path, false, 1);
+            expect_missing_download(mock, &file_path, 1);
             expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 2);
             expect_upload(mock, &file_path, 2);
         });
@@ -1610,7 +1650,7 @@ mod tests {
         let file_path = tmp_dir.join("test_remove_used.txt");
         let backend = build_backend(|mock| {
             expect_path(mock, &tmp_dir, 1);
-            expect_try_exists(mock, &file_path, false, 1);
+            expect_missing_download(mock, &file_path, 1);
             expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
         });
         let cache = build_cache(backend);
@@ -1640,9 +1680,9 @@ mod tests {
         let file_path3 = tmp_dir.join("test_cache_max_size3.txt");
         let backend = build_backend(|mock| {
             expect_path(mock, &tmp_dir, 3);
-            expect_try_exists(mock, &file_path1, false, 1);
-            expect_try_exists(mock, &file_path2, false, 1);
-            expect_try_exists(mock, &file_path3, false, 1);
+            expect_missing_download(mock, &file_path1, 1);
+            expect_missing_download(mock, &file_path2, 1);
+            expect_missing_download(mock, &file_path3, 1);
             expect_update_local_cache(mock, &file_path1, AccessMode::ReadWrite, 1);
             expect_update_local_cache(mock, &file_path2, AccessMode::ReadWrite, 1);
             expect_update_local_cache(mock, &file_path3, AccessMode::ReadWrite, 1);
@@ -1675,8 +1715,8 @@ mod tests {
             let cache = FileCache::new(1, Duration::from_secs(60), Duration::from_millis(100));
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 2);
-                expect_try_exists(mock, &tmp_dir.join("test_cache_keep_weak1.txt"), false, 1);
-                expect_try_exists(mock, &tmp_dir.join("test_cache_keep_weak2.txt"), false, 1);
+                expect_missing_download(mock, &tmp_dir.join("test_cache_keep_weak1.txt"), 1);
+                expect_missing_download(mock, &tmp_dir.join("test_cache_keep_weak2.txt"), 1);
                 expect_update_local_cache(
                     mock,
                     &tmp_dir.join("test_cache_keep_weak1.txt"),
@@ -1719,9 +1759,9 @@ mod tests {
         let file_path3 = tmp_dir.join("test_cache_max_size3.txt");
         let backend = build_backend(|mock| {
             expect_path(mock, &tmp_dir, 3);
-            expect_try_exists(mock, &file_path1, false, 1);
-            expect_try_exists(mock, &file_path2, false, 1);
-            expect_try_exists(mock, &file_path3, false, 1);
+            expect_missing_download(mock, &file_path1, 1);
+            expect_missing_download(mock, &file_path2, 1);
+            expect_missing_download(mock, &file_path3, 1);
             expect_update_local_cache(mock, &file_path1, AccessMode::ReadWrite, 1);
             expect_update_local_cache(mock, &file_path2, AccessMode::ReadWrite, 1);
             expect_update_local_cache(mock, &file_path3, AccessMode::ReadWrite, 1);
@@ -1756,8 +1796,8 @@ mod tests {
         let file_path2 = tmp_dir.join("test_remove_dir2.txt");
         let backend = build_backend(|mock| {
             expect_path(mock, &tmp_dir, 2);
-            expect_try_exists(mock, &file_path1, false, 1);
-            expect_try_exists(mock, &file_path2, false, 1);
+            expect_missing_download(mock, &file_path1, 1);
+            expect_missing_download(mock, &file_path2, 1);
             expect_update_local_cache(mock, &file_path1, AccessMode::ReadWrite, 1);
             expect_update_local_cache(mock, &file_path2, AccessMode::ReadWrite, 1);
             expect_remove_from_local_cache(mock, &file_path1, 1);
@@ -1974,13 +2014,263 @@ mod tests {
         use super::*;
         use std::io::ErrorKind;
 
+        struct GatedUploadBackend {
+            path: PathBuf,
+            started: tokio::sync::mpsc::UnboundedSender<PathBuf>,
+            permits: Arc<tokio::sync::Semaphore>,
+            first: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::backend::StorageBackend for GatedUploadBackend {
+            fn path(&self) -> &PathBuf {
+                &self.path
+            }
+
+            async fn upload(&self, path: &Path) -> std::io::Result<()> {
+                let fail = self.first.swap(false, Ordering::SeqCst);
+                self.started.send(path.to_path_buf()).unwrap();
+                self.permits.acquire().await.unwrap().forget();
+                if fail {
+                    Err(std::io::Error::from(ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            }
+
+            async fn update_local_cache(&self, _: &Path, _: &AccessMode) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            async fn invalidate_locally_cached_files(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+
+            async fn rename(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+                unreachable!()
+            }
+            async fn remove(&self, _: &Path) -> std::io::Result<()> {
+                unreachable!()
+            }
+            async fn remove_dir_all(&self, _: &Path) -> std::io::Result<()> {
+                unreachable!()
+            }
+            async fn create_dir_all(&self, _: &Path) -> std::io::Result<()> {
+                unreachable!()
+            }
+            async fn read_dir(&self, _: &Path) -> std::io::Result<Vec<PathBuf>> {
+                unreachable!()
+            }
+            async fn try_exists(&self, _: &Path) -> std::io::Result<bool> {
+                unreachable!()
+            }
+            async fn download(&self, _: &Path) -> std::io::Result<()> {
+                unreachable!()
+            }
+            async fn remove_from_local_cache_if_unused(&self, _: &Path) -> std::io::Result<bool> {
+                unreachable!()
+            }
+            async fn get_stats(&self, _: &Path) -> std::io::Result<Option<ObjectMetadata>> {
+                unreachable!()
+            }
+            async fn remove_from_local_cache(&self, _: &Path) -> std::io::Result<()> {
+                unreachable!()
+            }
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn scheduled_sync_limits_concurrent_uploads_and_drains_after_failure(
+            tmp_dir: PathBuf,
+        ) {
+            use std::task::Poll;
+
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let permits = Arc::new(tokio::sync::Semaphore::new(0));
+            let backend = Backend::from_backend(Box::new(GatedUploadBackend {
+                path: tmp_dir.clone(),
+                started: started_tx,
+                permits: Arc::clone(&permits),
+                first: AtomicBool::new(true),
+            }));
+            let cache = FileCache::new(8, Duration::from_secs(60), Duration::from_secs(60));
+            cache.stop_sync_worker();
+            cache.set_storage_backend(backend).await;
+            let paths: Vec<_> = (0..6).map(|i| tmp_dir.join(format!("{i}.txt"))).collect();
+            for path in &paths {
+                fs::write(path, b"existing").unwrap();
+                cache
+                    .write_or_create(path, SeekFrom::Start(0))
+                    .await
+                    .unwrap()
+                    .write_all(b"dirty")
+                    .unwrap();
+            }
+
+            let interval = Some(Arc::new(RwLock::new(Duration::ZERO)));
+            let sync = FileCache::sync_rw_and_unused_files(
+                &cache.read_only,
+                &cache.backend,
+                &cache.cache,
+                &cache.pending_accesses,
+                &interval,
+            );
+            futures::pin_mut!(sync);
+            assert!(matches!(futures::poll!(sync.as_mut()), Poll::Pending));
+            let first = started_rx.try_recv().unwrap();
+            for _ in 1..4 {
+                started_rx.try_recv().expect("four uploads must start");
+            }
+            assert!(started_rx.try_recv().is_err(), "fifth upload started early");
+
+            permits.add_permits(1);
+            assert!(matches!(futures::poll!(sync.as_mut()), Poll::Pending));
+            started_rx
+                .try_recv()
+                .expect("fifth upload must start after failure");
+            assert!(started_rx.try_recv().is_err(), "sixth upload started early");
+
+            permits.add_permits(5);
+            sync.await.unwrap();
+            started_rx.try_recv().expect("sixth upload must start");
+            assert!(started_rx.try_recv().is_err());
+            for path in paths {
+                let file = cache
+                    .cache
+                    .read()
+                    .await
+                    .unwrap()
+                    .get(&path)
+                    .unwrap()
+                    .clone();
+                assert_eq!(file.read().await.unwrap().is_synced(), path != first);
+            }
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn force_sync_limits_concurrency_and_drains_all_candidates_after_failure(
+            tmp_dir: PathBuf,
+        ) {
+            use std::task::Poll;
+
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let permits = Arc::new(tokio::sync::Semaphore::new(0));
+            let backend = Backend::from_backend(Box::new(GatedUploadBackend {
+                path: tmp_dir.clone(),
+                started: started_tx,
+                permits: Arc::clone(&permits),
+                first: AtomicBool::new(true),
+            }));
+            let count = FILE_CACHE_SYNC_BATCH_SIZE + 3;
+            let cache = FileCache::new(count, Duration::from_secs(60), Duration::from_secs(60));
+            cache.stop_sync_worker();
+            cache.set_storage_backend(backend).await;
+            let paths: Vec<_> = (0..count)
+                .map(|i| tmp_dir.join(format!("{i}.txt")))
+                .collect();
+            for path in &paths {
+                fs::write(path, b"existing").unwrap();
+                cache
+                    .write_or_create(path, SeekFrom::Start(0))
+                    .await
+                    .unwrap()
+                    .write_all(b"dirty")
+                    .unwrap();
+            }
+
+            let sync = cache.force_sync_all();
+            futures::pin_mut!(sync);
+            tokio::task::yield_now().await;
+            assert!(matches!(futures::poll!(sync.as_mut()), Poll::Pending));
+            let failed = started_rx.try_recv().unwrap();
+            for _ in 1..FILE_CACHE_SYNC_CONCURRENCY {
+                started_rx
+                    .try_recv()
+                    .expect("uploads must reach the concurrency limit");
+            }
+            assert!(
+                started_rx.try_recv().is_err(),
+                "upload exceeded the concurrency limit"
+            );
+
+            permits.add_permits(1);
+            assert!(matches!(futures::poll!(sync.as_mut()), Poll::Pending));
+            started_rx
+                .try_recv()
+                .expect("another upload must start after failure");
+            assert!(
+                started_rx.try_recv().is_err(),
+                "upload exceeded the concurrency limit"
+            );
+
+            permits.add_permits(count - 1);
+            sync.await.unwrap();
+            for _ in (FILE_CACHE_SYNC_CONCURRENCY + 1)..count {
+                started_rx
+                    .try_recv()
+                    .expect("every candidate must be attempted");
+            }
+            assert!(started_rx.try_recv().is_err());
+            for path in paths {
+                let file = cache
+                    .cache
+                    .read()
+                    .await
+                    .unwrap()
+                    .get(&path)
+                    .unwrap()
+                    .clone();
+                assert_eq!(file.read().await.unwrap().is_synced(), path != failed);
+            }
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn force_sync_waits_for_busy_file(tmp_dir: PathBuf) {
+            use std::task::Poll;
+
+            let path = tmp_dir.join("busy.txt");
+            let backend = build_backend(|mock| {
+                expect_path(mock, &tmp_dir, 1);
+                expect_update_local_cache(mock, &path, AccessMode::ReadWrite, 1);
+                mock.expect_invalidate_locally_cached_files()
+                    .returning(Vec::new)
+                    .times(1);
+                expect_upload(mock, &path, 1);
+            });
+            fs::write(&path, b"existing").unwrap();
+            let cache = build_cache(backend);
+            let mut file = cache
+                .write_or_create(&path, SeekFrom::Start(0))
+                .await
+                .unwrap();
+            file.write_all(b"dirty").unwrap();
+
+            let sync = cache.force_sync_all();
+            futures::pin_mut!(sync);
+            assert!(matches!(futures::poll!(sync.as_mut()), Poll::Pending));
+            assert!(!file.is_synced());
+            drop(file);
+            sync.await.unwrap();
+            let file = cache
+                .cache
+                .read()
+                .await
+                .unwrap()
+                .get(&path)
+                .unwrap()
+                .clone();
+            assert!(file.read().await.unwrap().is_synced());
+        }
+
         #[rstest]
         #[tokio::test]
         async fn test_sync_unused_files(tmp_dir: PathBuf) {
             let file_path = tmp_dir.join("test_sync_rw_and_unused_files.txt");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 mock.expect_invalidate_locally_cached_files()
                     .returning(Vec::new)
@@ -2001,12 +2291,54 @@ mod tests {
         }
 
         #[rstest]
+        #[tokio::test]
+        async fn sync_continues_after_upload_failure(tmp_dir: PathBuf) {
+            let paths = [tmp_dir.join("failed.txt"), tmp_dir.join("success.txt")];
+            for path in &paths {
+                fs::write(path, b"existing").unwrap();
+            }
+            let backend = build_backend(|mock| {
+                expect_path(mock, &tmp_dir, paths.len());
+                for path in &paths {
+                    expect_update_local_cache(mock, path, AccessMode::ReadWrite, 1);
+                }
+                mock.expect_invalidate_locally_cached_files()
+                    .returning(Vec::new)
+                    .times(1);
+                let failed = paths[0].clone();
+                mock.expect_upload().times(2).returning(move |path| {
+                    if path == failed {
+                        Err(std::io::Error::from(ErrorKind::PermissionDenied))
+                    } else {
+                        Ok(())
+                    }
+                });
+            });
+            let cache = build_cache(backend);
+            for path in &paths {
+                cache
+                    .write_or_create(path, SeekFrom::Start(0))
+                    .await
+                    .unwrap()
+                    .write_all(b"dirty")
+                    .unwrap();
+            }
+
+            cache.force_sync_all().await.unwrap();
+
+            for (path, expected) in paths.iter().zip([false, true]) {
+                let file = cache.cache.read().await.unwrap().get(path).unwrap().clone();
+                assert_eq!(file.read().await.unwrap().is_synced(), expected);
+            }
+        }
+
+        #[rstest]
         #[tokio::test(flavor = "multi_thread")]
         async fn test_not_sync_used_files(tmp_dir: PathBuf) {
             let file_path = tmp_dir.join("test_not_sync_unused_files.txt");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
             });
             let cache = build_cache(backend);
@@ -2037,7 +2369,7 @@ mod tests {
             let file_path = tmp_dir.join("test_locked_write_sync_candidate.txt");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 mock.expect_invalidate_locally_cached_files()
                     .returning(Vec::new)
@@ -2083,7 +2415,7 @@ mod tests {
             let file_path = tmp_dir.join("test_locked_read_sync_candidate.txt");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 mock.expect_invalidate_locally_cached_files()
                     .returning(Vec::new)
@@ -2154,7 +2486,7 @@ mod tests {
             let file_path = tmp_dir.join("invalidated_unsynced_file.txt");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 let invalidated_path = file_path.clone();
                 mock.expect_invalidate_locally_cached_files()
@@ -2191,7 +2523,7 @@ mod tests {
             let file_path = tmp_dir.join("active_invalidated_file.txt");
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, 1);
-                expect_try_exists(mock, &file_path, false, 1);
+                expect_missing_download(mock, &file_path, 1);
                 expect_update_local_cache(mock, &file_path, AccessMode::ReadWrite, 1);
                 let invalidated_path = file_path.clone();
                 mock.expect_invalidate_locally_cached_files()
@@ -2261,7 +2593,7 @@ mod tests {
             let backend = build_backend(|mock| {
                 expect_path(mock, &tmp_dir, file_count);
                 for file_path in &file_paths {
-                    expect_try_exists(mock, file_path, false, 1);
+                    expect_missing_download(mock, file_path, 1);
                     expect_update_local_cache(mock, file_path, AccessMode::ReadWrite, 1);
                 }
                 mock.expect_invalidate_locally_cached_files()

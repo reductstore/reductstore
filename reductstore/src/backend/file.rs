@@ -1,6 +1,6 @@
 // Copyright 2021-2026 ReductSoftware UG
 // Licensed under the Apache License, Version 2.0
-use crate::backend::BoxedBackend;
+use crate::backend::{is_remote_object_not_found, BoxedBackend};
 use log::debug;
 use std::fs::File as StdFile;
 use std::fs::OpenOptions as StdOpenOptions;
@@ -75,6 +75,22 @@ impl OpenOptions {
     }
 
     pub async fn open<P: AsRef<std::path::Path>>(&mut self, path: P) -> std::io::Result<File> {
+        self.open_inner(path, false).await.map(|file| file.unwrap())
+    }
+
+    /// Return None only for a confirmed absent remote object or local file.
+    pub(crate) async fn open_if_exists<P: AsRef<std::path::Path>>(
+        &mut self,
+        path: P,
+    ) -> std::io::Result<Option<File>> {
+        self.open_inner(path, true).await
+    }
+
+    async fn open_inner<P: AsRef<std::path::Path>>(
+        &mut self,
+        path: P,
+        missing_is_none: bool,
+    ) -> std::io::Result<Option<File>> {
         let create = self.create && !self.ignore_write;
         if self.ignore_write {
             self.inner.write(false);
@@ -91,20 +107,29 @@ impl OpenOptions {
             }
         }
 
-        if !full_path.exists() {
+        if !full_path.try_exists()? {
             // the call initiates downloading the file from remote storage if needed
-            if self.backend.try_exists(&full_path).await? {
-                self.backend.download(&full_path).await?;
-            } else if !create {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("File {:?} does not exist", full_path),
-                ));
+            if let Err(err) = self.backend.download(&full_path).await {
+                if missing_is_none && is_remote_object_not_found(&err) {
+                    return Ok(None);
+                }
+                if !create || !is_remote_object_not_found(&err) {
+                    return Err(err);
+                }
             }
         }
 
-        let file = self.inner.open(full_path.clone())?;
-        Ok(File {
+        let file = match self.inner.open(full_path.clone()) {
+            Err(err)
+                if missing_is_none
+                    && self.backend.is_local()
+                    && err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        };
+        Ok(Some(File {
             inner: file,
             backend: Arc::clone(&self.backend),
             path: full_path,
@@ -114,7 +139,7 @@ impl OpenOptions {
             is_locally_synced: true,
             mode: self.mode.clone(),
             ignore_write: self.ignore_write,
-        })
+        }))
     }
 }
 
@@ -252,6 +277,7 @@ mod tests {
 
     mod open_options {
         use super::*;
+        use crate::backend::remote_object_not_found;
         use std::fs;
 
         #[rstest]
@@ -260,11 +286,6 @@ mod tests {
             let path = mock_backend.path().to_path_buf();
             let copy_path = path.clone();
 
-            // check if file exists
-            mock_backend
-                .expect_try_exists()
-                .times(1)
-                .returning(|_| Ok(true));
             // download because it does not exist in cache
             mock_backend.expect_download().times(1).returning(move |p| {
                 assert_eq!(p, copy_path.join("non-existing.txt").as_path());
@@ -313,14 +334,10 @@ mod tests {
 
             mock_backend.expect_create_dir_all().times(0);
 
-            mock_backend
-                .expect_try_exists()
-                .times(1)
-                .returning(move |p| {
-                    assert_eq!(p, copy_path.join("new_file.txt").as_path());
-                    Ok(false)
-                });
-            mock_backend.expect_download().times(0);
+            mock_backend.expect_download().times(1).returning(move |p| {
+                assert_eq!(p, copy_path.join("new_file.txt").as_path());
+                Err(remote_object_not_found("new_file.txt"))
+            });
 
             let file = OpenOptions::new(Arc::new(Box::new(mock_backend)))
                 .write(true)
@@ -348,14 +365,10 @@ mod tests {
                     fs::create_dir_all(p)?;
                     Ok(())
                 });
-            mock_backend
-                .expect_try_exists()
-                .times(1)
-                .returning(move |p| {
-                    assert_eq!(p, copy_path.join("missing/parent/new_file.txt").as_path());
-                    Ok(false)
-                });
-            mock_backend.expect_download().times(0);
+            mock_backend.expect_download().times(1).returning(move |p| {
+                assert_eq!(p, copy_path.join("missing/parent/new_file.txt").as_path());
+                Err(remote_object_not_found("missing/parent/new_file.txt"))
+            });
 
             let file = OpenOptions::new(Arc::new(Box::new(mock_backend)))
                 .write(true)
@@ -367,6 +380,54 @@ mod tests {
             assert_eq!(file.mode(), &AccessMode::ReadWrite);
             assert_eq!(file.path(), &path.join("missing/parent/new_file.txt"));
             assert_eq!(file.metadata().unwrap().len(), 0);
+        }
+
+        #[rstest]
+        #[case(false)]
+        #[case(true)]
+        #[tokio::test(flavor = "current_thread")]
+        async fn ordinary_download_errors_are_propagated(
+            mut mock_backend: MockBackend,
+            #[case] create: bool,
+        ) {
+            let path = mock_backend.path().join("missing.txt");
+            mock_backend.expect_download().times(1).returning(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "local parent missing",
+                ))
+            });
+            let result = OpenOptions::new(Arc::new(Box::new(mock_backend)))
+                .read(true)
+                .write(create)
+                .create(create)
+                .open(&path)
+                .await;
+            let err = match result {
+                Err(err) => err,
+                Ok(_) => panic!("expected error"),
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(err.to_string(), "local parent missing");
+            assert!(!path.exists());
+        }
+
+        #[rstest]
+        #[tokio::test(flavor = "current_thread")]
+        async fn missing_remote_object_is_returned_without_create(mut mock_backend: MockBackend) {
+            mock_backend
+                .expect_download()
+                .times(1)
+                .returning(|_| Err(remote_object_not_found("missing.txt")));
+            let result = OpenOptions::new(Arc::new(Box::new(mock_backend)))
+                .read(true)
+                .open("missing.txt")
+                .await;
+            let err = match result {
+                Err(err) => err,
+                Ok(_) => panic!("expected error"),
+            };
+            assert!(is_remote_object_not_found(&err));
         }
     }
 

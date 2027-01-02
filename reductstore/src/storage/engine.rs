@@ -100,7 +100,8 @@ impl StorageEngineBuilder {
             DiscoveryDepth::FirstLevel,
             Arc::clone(&file_cache),
         )
-        .await;
+        .await
+        .expect("Failed to load folder map");
         for path in folder_keeper
             .list_folders()
             .await
