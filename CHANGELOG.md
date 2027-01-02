@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Improve remote-storage startup and scheduled synchronization with bounded concurrency and fewer metadata requests, [#1794](https://github.com/reductstore/reductstore/pull/1794)
 - Raise the minimum supported Rust version to 1.95 and update `parking_lot` to 0.13.0, [PR-1763](https://github.com/reductstore/reductstore/pull/1763)
 
 ### Internal
